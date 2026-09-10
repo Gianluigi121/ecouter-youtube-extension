@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Écouter — YouTube Study Mode",
+  "version": "0.3.1",
+  "description": "Turn the current YouTube video into a synchronized French and English listening workspace.",
+  "minimum_chrome_version": "138",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Open Écouter study mode"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["content.css", "channel-maps/leo.json"],
+      "matches": ["https://www.youtube.com/*", "https://youtube.com/*"]
+    }
+  ]
+}
