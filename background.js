@@ -1,5 +1,13 @@
 const YOUTUBE_VIDEO_URL = /^https:\/\/(?:www\.)?youtube\.com\/watch(?:\?|$)/;
 const CAPTION_DATA_REQUEST = 'ecouter:get-caption-data';
+const STUDY_API_REQUEST = 'ecouter:study-api';
+const STUDY_API_PERMISSION_REQUEST = 'ecouter:request-study-api-permission';
+
+try {
+  importScripts('config.js');
+} catch (error) {
+  console.warn('Écouter could not load its optional online configuration.', error);
+}
 
 async function readCaptionData(tabId) {
   const results = await chrome.scripting.executeScript({
@@ -7,8 +15,11 @@ async function readCaptionData(tabId) {
     world: 'MAIN',
     func: async () => {
       let playerResponse = null;
+      let selectedCaptionTrack = null;
       try {
-        playerResponse = document.querySelector('#movie_player')?.getPlayerResponse?.() || null;
+        const player = document.querySelector('#movie_player');
+        playerResponse = player?.getPlayerResponse?.() || null;
+        selectedCaptionTrack = player?.getOption?.('captions', 'track') || null;
       } catch {
         // Some YouTube player variants do not expose getPlayerResponse.
       }
@@ -76,6 +87,9 @@ async function readCaptionData(tabId) {
         title: details.title || document.title.replace(/\s*-\s*YouTube\s*$/, ''),
         channelId: details.channelId || '',
         channelName: details.author || '',
+        defaultAudioLanguage: playerResponse?.microformat?.playerMicroformatRenderer?.defaultAudioLanguage || '',
+        selectedLanguage: selectedCaptionTrack?.languageCode || '',
+        selectedVssId: selectedCaptionTrack?.vssId || '',
         transcript,
         transcriptError,
         tracks: tracks.map((track) => ({
@@ -87,6 +101,7 @@ async function readCaptionData(tabId) {
             || 'Captions',
           kind: track.kind || '',
           vssId: track.vssId || '',
+          isDefault: Boolean(track.isDefault),
           isTranslatable: Boolean(track.isTranslatable),
         })).filter((track) => track.baseUrl),
       };
@@ -94,6 +109,61 @@ async function readCaptionData(tabId) {
   });
 
   return results[0]?.result || { videoId: '', tracks: [] };
+}
+
+function studyApiBaseUrl() {
+  return String(globalThis.EcouterConfig?.studyMapApiBaseUrl || '').replace(/\/+$/u, '');
+}
+
+function studyApiOriginPattern() {
+  const baseUrl = studyApiBaseUrl();
+  if (!baseUrl) return '';
+  try {
+    return `${new URL(baseUrl).origin}/*`;
+  } catch {
+    return '';
+  }
+}
+
+async function requestStudyApiPermission() {
+  const origin = studyApiOriginPattern();
+  if (!origin) return { ok: false, error: 'The online StudyMap service is not configured in this build.' };
+  const alreadyGranted = await chrome.permissions.contains({ origins: [origin] });
+  const granted = alreadyGranted || await chrome.permissions.request({ origins: [origin] });
+  return granted
+    ? { ok: true }
+    : { ok: false, error: 'Chrome did not grant access to the configured StudyMap service.' };
+}
+
+async function callStudyApi(request) {
+  const baseUrl = studyApiBaseUrl();
+  if (!baseUrl) throw new Error('The online StudyMap service is not configured in this build.');
+  const routes = {
+    lookup: '/v1/study-maps/lookup',
+    generate: '/v1/study-maps/generate',
+  };
+  const route = request.action === 'job'
+    ? `/v1/jobs/${encodeURIComponent(request.jobId || '')}`
+    : routes[request.action];
+  if (!route) throw new Error('Unknown StudyMap API action.');
+  const controller = new AbortController();
+  const timeout = Number(request.timeout) || 10000;
+  const timer = setTimeout(() => controller.abort(), Math.min(30000, Math.max(1000, timeout)));
+  try {
+    const response = await fetch(`${baseUrl}${route}`, {
+      method: request.action === 'job' ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: request.action === 'job' ? undefined : JSON.stringify(request.body || {}),
+      signal: controller.signal,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok && response.status !== 404) {
+      throw new Error(payload.error || `StudyMap API returned ${response.status}.`);
+    }
+    return { ok: response.ok, statusCode: response.status, data: payload };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function showBadge(tabId, text, color) {
@@ -115,7 +185,7 @@ chrome.action.onClicked.addListener(async (tab) => {
   try {
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ['core.js', 'content.js'],
+      files: ['config.js', 'core.js', 'packages/study-pipeline/index.js', 'content.js'],
     });
   } catch (error) {
     console.error('Écouter could not start on this tab.', error);
@@ -124,6 +194,18 @@ chrome.action.onClicked.addListener(async (tab) => {
 });
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request?.type === STUDY_API_PERMISSION_REQUEST) {
+    requestStudyApiPermission()
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: error?.message || 'Permission request failed.' }));
+    return true;
+  }
+  if (request?.type === STUDY_API_REQUEST) {
+    callStudyApi(request)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: error?.message || 'StudyMap request failed.' }));
+    return true;
+  }
   if (request?.type !== CAPTION_DATA_REQUEST) return false;
   if (!sender.tab?.id) {
     sendResponse({ ok: false, error: 'No YouTube tab was attached to this request.' });

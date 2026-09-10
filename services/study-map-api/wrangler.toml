@@ -1,0 +1,26 @@
+name = "ecouter-study-map-api"
+main = "src/index.js"
+compatibility_date = "2026-09-01"
+
+[vars]
+TRANSLATION_PROVIDER = "deepl"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ecouter-study-maps"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "STUDY_MAPS"
+bucket_name = "ecouter-study-maps"
+
+[[queues.producers]]
+binding = "TRANSLATION_JOBS"
+queue = "ecouter-translation-jobs"
+
+[[queues.consumers]]
+queue = "ecouter-translation-jobs"
+max_batch_size = 1
+max_retries = 3
+dead_letter_queue = "ecouter-translation-jobs-dlq"

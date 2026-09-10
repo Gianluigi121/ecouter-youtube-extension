@@ -172,3 +172,68 @@ test('finds the active transcript segment', () => {
   assert.equal(core.findActiveIndex(segments, 3), 1);
   assert.equal(core.findActiveIndex(segments, 8), -1);
 });
+
+test('splits one oversized YouTube cue into readable paragraphs', () => {
+  const source = Array.from({ length: 145 }, (_, index) => `mot${index + 1}${index % 24 === 23 ? '.' : ''}`).join(' ');
+  const paragraphs = core.groupSegmentsIntoParagraphs([
+    { start: 0, end: 92, source },
+  ], { sourceLanguage: 'fr', targetWords: 32, maxWords: 48, maxDuration: 30 });
+
+  assert.ok(paragraphs.length >= 3);
+  assert.ok(paragraphs.every((paragraph) => core.wordTokens(paragraph.source, 'fr').length <= 48));
+  assert.equal(paragraphs.flatMap((paragraph) => paragraph.words).length, 145);
+  assert.equal(paragraphs[0].start, 0);
+  assert.equal(paragraphs.at(-1).end, 92);
+});
+
+test('uses language-aware tokens for text without spaces', () => {
+  const tokens = core.wordTokens('今日は東京へ行きます。', 'ja');
+  assert.ok(tokens.length > 2);
+  assert.equal(tokens.join(''), '今日は東京へ行きます。');
+});
+
+test('creates versioned base and translation maps without source text', async () => {
+  const cues = [
+    { start: 0, end: 2, source: 'Bonjour à tous.' },
+    { start: 2, end: 4, source: 'Bienvenue ici.' },
+  ];
+  const baseMap = await core.createBaseMap(cues, {
+    provider: 'youtube',
+    mediaId: 'abc123',
+    trackId: '.fr',
+    sourceLanguage: 'fr',
+    targetLanguage: 'en',
+  }, { targetWords: 3, maxWords: 8 });
+  const serializedBase = JSON.stringify(baseMap);
+  assert.equal(baseMap.id.length, 64);
+  assert.equal(baseMap.fingerprint.length, 64);
+  assert.equal(serializedBase.includes('Bonjour'), false);
+
+  const translationMap = await core.createTranslationMap(
+    baseMap.id,
+    'en',
+    baseMap.paragraphs.map((_, index) => `Translation ${index + 1}`),
+  );
+  const paragraphs = core.applyParagraphTimingMap(cues, baseMap, { sourceLanguage: 'fr' });
+  const translated = core.applyTranslationMap(paragraphs, translationMap, 'en');
+  assert.equal(translationMap.id.length, 64);
+  assert.equal(translated[0].target, 'Translation 1');
+});
+
+test('fingerprints change when timed source captions change', async () => {
+  const first = await core.createBaseMap(
+    [{ start: 0, end: 2, source: 'Bonjour.' }],
+    { provider: 'youtube', mediaId: 'same', sourceLanguage: 'fr' },
+  );
+  const second = await core.createBaseMap(
+    [{ start: 0, end: 2, source: 'Bonsoir.' }],
+    { provider: 'youtube', mediaId: 'same', sourceLanguage: 'fr' },
+  );
+  assert.notEqual(first.id, second.id);
+  assert.notEqual(first.fingerprint, second.fingerprint);
+});
+
+test('scores normalized dictation answers', () => {
+  assert.equal(core.scoreDictation('Bonjour, mes amis !', 'bonjour mes amis', 'fr').accuracy, 100);
+  assert.ok(core.scoreDictation('Bonjour mes amis', 'Bonsoir les amis', 'fr').accuracy < 100);
+});

@@ -1,9 +1,9 @@
 {
   "name": "ecouter-youtube-extension",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "scripts": {
     "test": "node --test tests/*.test.js",
-    "check": "node --check background.js && node --check core.js && node --check content.js && node --test tests/*.test.js"
+    "check": "node --check background.js && node --check config.js && node --check core.js && node --check packages/study-pipeline/index.js && node --check content.js && node --check services/study-map-api/src/index.js && node --test tests/*.test.js"
   }
 }

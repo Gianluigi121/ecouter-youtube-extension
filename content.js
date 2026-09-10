@@ -10,18 +10,35 @@
 
   const core = globalThis.EcouterCore;
   if (!core) throw new Error('Écouter transcript utilities were not loaded.');
+  const pipelineModule = globalThis.EcouterStudyPipeline;
+  if (!pipelineModule) throw new Error('Écouter study pipeline was not loaded.');
+  const config = globalThis.EcouterConfig || {};
+
+  const LANGUAGE_OPTIONS = [
+    'ar', 'bg', 'bn', 'cs', 'da', 'de', 'el', 'en', 'es', 'fi', 'fr', 'he', 'hi',
+    'hr', 'hu', 'id', 'it', 'ja', 'kn', 'ko', 'lt', 'mr', 'nl', 'no', 'pl', 'pt',
+    'ro', 'ru', 'sk', 'sl', 'sv', 'ta', 'te', 'th', 'tr', 'uk', 'vi', 'zh', 'zh-Hant',
+  ];
 
   const DEFAULT_SETTINGS = {
     showEnglish: true,
     followAudio: true,
     focusMode: false,
     miniPlayer: false,
+    sourceLanguage: 'auto',
+    targetLanguage: 'en',
+    onlineMaps: false,
+    dictationMode: false,
+    loopParagraph: false,
   };
 
-  const SETTINGS_SCHEMA_VERSION = 3;
+  const SETTINGS_SCHEMA_VERSION = 4;
   const CAPTION_DATA_REQUEST = 'ecouter:get-caption-data';
-  const TRANSCRIPT_CACHE_KEY = 'ecouterTranscriptCacheV4';
-  const TRANSCRIPT_CACHE_LIMIT = 24;
+  const STUDY_API_REQUEST = 'ecouter:study-api';
+  const STUDY_API_PERMISSION_REQUEST = 'ecouter:request-study-api-permission';
+  const TRANSLATION_MAP_CACHE_KEY = 'ecouterTranslationMapsV1';
+  const DICTATION_PROGRESS_KEY = 'ecouterDictationProgressV1';
+  const TRANSLATION_CACHE_LIMIT = 64;
   const CHANNEL_TIMING_MAP_PATH = 'channel-maps/leo.json';
   let channelTimingMapPromise = null;
 
@@ -55,6 +72,74 @@
 
   const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+  function languageLabel(language) {
+    const code = core.normalizeLanguageTag(language);
+    try {
+      return new Intl.DisplayNames([navigator.language || 'en'], { type: 'language' }).of(code) || code;
+    } catch {
+      return code;
+    }
+  }
+
+  function createLocalTranslationRepository() {
+    return {
+      async getTranslation(id) {
+        const stored = await chrome.storage.local.get(TRANSLATION_MAP_CACHE_KEY);
+        return stored[TRANSLATION_MAP_CACHE_KEY]?.[id]?.map || null;
+      },
+      async putTranslation(map) {
+        if (!map?.id) return;
+        const stored = await chrome.storage.local.get(TRANSLATION_MAP_CACHE_KEY);
+        const cache = stored[TRANSLATION_MAP_CACHE_KEY] || {};
+        cache[map.id] = { updatedAt: Date.now(), map };
+        const trimmed = Object.fromEntries(
+          Object.entries(cache)
+            .sort(([, left], [, right]) => (right.updatedAt || 0) - (left.updatedAt || 0))
+            .slice(0, TRANSLATION_CACHE_LIMIT),
+        );
+        await chrome.storage.local.set({ [TRANSLATION_MAP_CACHE_KEY]: trimmed });
+      },
+    };
+  }
+
+  function createRemoteTranslationRepository() {
+    const request = async (action, body = null, jobId = '') => {
+      const response = await chrome.runtime.sendMessage({
+        type: STUDY_API_REQUEST,
+        action,
+        body,
+        jobId,
+        timeout: action === 'lookup'
+          ? Number(config.onlineLookupTimeoutMs) || 2500
+          : Number(config.onlineGenerationTimeoutMs) || 20000,
+      });
+      if (!response?.ok && response?.statusCode !== 404) {
+        throw new Error(response?.error || 'The online StudyMap service is unavailable.');
+      }
+      return response?.data || null;
+    };
+    return {
+      async getTranslation(identity) {
+        const result = await request('lookup', identity);
+        return result?.translationMap || null;
+      },
+      async requestTranslation(payload) {
+        let result = await request('generate', payload);
+        if (result?.translationMap) return result;
+        const jobId = result?.jobId;
+        if (!jobId) return result;
+        const deadline = Date.now() + (Number(config.onlineGenerationTimeoutMs) || 20000);
+        while (Date.now() < deadline) {
+          await delay(1200);
+          result = await request('job', null, jobId);
+          if (result?.status === 'ready' && result.translationMap) return result;
+          if (result?.status === 'failed') throw new Error(result.error || 'Online translation failed.');
+        }
+        return { status: 'queued', jobId };
+      },
+    };
+  }
+
   class EcouterController {
     constructor() {
       this.active = false;
@@ -64,6 +149,7 @@
       this.activeIndex = -1;
       this.activeFrenchIndex = -1;
       this.activeEnglishIndex = -1;
+      this.loopIndex = -1;
       this.browsingTranscript = false;
       this.currentVideoId = '';
       this.host = null;
@@ -84,6 +170,14 @@
       this.translationRun = 0;
       this.captionMetadata = null;
       this.paragraphSource = '';
+      this.currentStudy = null;
+      this.sourceLanguage = 'und';
+      this.targetLanguage = 'en';
+      this.sourceTrack = null;
+      this.pipeline = new pipelineModule.StudyPipeline({
+        localRepository: createLocalTranslationRepository(),
+        remoteRepository: createRemoteTranslationRepository(),
+      });
     }
 
     async toggle() {
@@ -142,6 +236,7 @@
       this.rows = [];
       this.segments = [];
       this.activeIndex = -1;
+      this.loopIndex = -1;
       this.browsingTranscript = false;
       try {
         this.translator?.destroy?.();
@@ -151,6 +246,8 @@
       this.translator = null;
       this.captionMetadata = null;
       this.paragraphSource = '';
+      this.currentStudy = null;
+      this.sourceTrack = null;
     }
 
     async loadSettings() {
@@ -160,6 +257,9 @@
         if (stored.ecouterSettingsSchema !== SETTINGS_SCHEMA_VERSION) {
           this.settings.miniPlayer = false;
           this.settings.focusMode = false;
+          this.settings.onlineMaps = false;
+          this.settings.dictationMode = false;
+          this.settings.loopParagraph = false;
           await chrome.storage.local.set({
             ecouterSettings: this.settings,
             ecouterSettingsSchema: SETTINGS_SCHEMA_VERSION,
@@ -217,10 +317,15 @@
             <strong class="brand">Écouter<em>!</em></strong>
             <span>YouTube study mode</span>
           </div>
+          <div class="language-controls" aria-label="Study languages">
+            <label><span>From</span><select data-source-language aria-label="Transcript language"></select></label>
+            <b aria-hidden="true">→</b>
+            <label><span>To</span><select data-target-language aria-label="Translation language"></select></label>
+          </div>
           <div class="topbar-actions">
             <button type="button" class="quiet-button" data-action="refresh">Refresh transcript</button>
             <button type="button" class="quiet-button" data-action="import">Paste SRT/VTT</button>
-            <button type="button" class="quiet-button" data-action="capture-english" title="Capture an English track selected in YouTube">Capture English</button>
+            <button type="button" class="quiet-button" data-action="capture-english" title="Capture the target-language track selected in YouTube">Capture target</button>
             <button type="button" class="translate-button" data-action="translate">Translate to English</button>
             <button type="button" class="icon-button" data-action="close" aria-label="Close Écouter study mode">×</button>
           </div>
@@ -233,22 +338,25 @@
             <p data-status role="status" aria-live="polite">Looking for the transcript…</p>
           </div>
           <div class="setting-list" aria-label="Study mode settings">
-            <button type="button" class="setting-toggle" data-setting="showEnglish" aria-pressed="true"><span>English</span><i></i></button>
+            <button type="button" class="setting-toggle" data-setting="showEnglish" aria-pressed="true"><span data-target-toggle>Translation</span><i></i></button>
             <button type="button" class="setting-toggle" data-setting="followAudio" aria-pressed="true"><span>Follow audio</span><i></i></button>
             <button type="button" class="setting-toggle" data-setting="focusMode" aria-pressed="false"><span>Focus page</span><i></i></button>
             <button type="button" class="setting-toggle" data-setting="miniPlayer" aria-pressed="true"><span>Mini player</span><i></i></button>
+            <button type="button" class="setting-toggle" data-setting="dictationMode" aria-pressed="false"><span>Dictation</span><i></i></button>
+            <button type="button" class="setting-toggle" data-setting="loopParagraph" aria-pressed="false"><span>Repeat line</span><i></i></button>
+            <button type="button" class="setting-toggle" data-setting="onlineMaps" data-online-setting aria-pressed="false"><span>Online maps</span><i></i></button>
           </div>
         </section>
 
         <div class="column-headings">
           <span class="time-heading">Time</span>
-          <span>Français</span>
-          <span class="english-column">English translation</span>
+          <span data-source-heading>Source</span>
+          <span class="english-column" data-target-heading>Translation</span>
         </div>
 
         <section class="transcript" aria-label="Synchronized bilingual transcript">
           <div class="empty-state" data-empty>
-            <div class="empty-mark">FR / EN</div>
+            <div class="empty-mark" data-language-mark>→ EN</div>
             <h3>Preparing this video’s transcript</h3>
             <p>Écouter opens YouTube’s transcript automatically when the video provides one. If it is unavailable, you can paste an SRT/VTT file instead.</p>
             <div class="empty-actions">
@@ -266,11 +374,11 @@
             <div class="modal-heading">
               <div>
                 <span class="eyebrow">LOCAL IMPORT</span>
-                <h3 id="ecouter-import-title">Paste a timestamped French transcript</h3>
+                <h3 id="ecouter-import-title">Paste a timestamped transcript</h3>
               </div>
               <button type="button" class="icon-button" data-action="cancel-import" aria-label="Close import dialog">×</button>
             </div>
-            <p>Paste SRT, WebVTT, or copied transcript text containing timestamps. It stays in this tab and is not uploaded.</p>
+            <p>Paste SRT, WebVTT, or copied transcript text containing timestamps. It stays local unless you have explicitly enabled online maps and request cloud translation.</p>
             <textarea data-import-text spellcheck="false" placeholder="00:00:01.000 --> 00:00:04.000&#10;Bonjour et bienvenue…"></textarea>
             <p class="import-error" data-import-error role="alert"></p>
             <div class="modal-actions">
@@ -285,6 +393,8 @@
       const below = mountPoint.querySelector(':scope > #below') || mountPoint.querySelector('#below');
       mountPoint.insertBefore(this.host, below || null);
       this.collectRefs();
+      this.populateLanguageControls();
+      this.updateLanguageInterface();
     }
 
     collectRefs() {
@@ -296,6 +406,13 @@
         empty: find('[data-empty]'),
         rows: find('[data-rows]'),
         translate: find('[data-action="translate"]'),
+        captureTarget: find('[data-action="capture-english"]'),
+        sourceLanguage: find('[data-source-language]'),
+        targetLanguage: find('[data-target-language]'),
+        sourceHeading: find('[data-source-heading]'),
+        targetHeading: find('[data-target-heading]'),
+        targetToggle: find('[data-target-toggle]'),
+        languageMark: find('[data-language-mark]'),
         returnCurrent: find('[data-action="return-current"]'),
         modal: find('[data-modal]'),
         importText: find('[data-import-text]'),
@@ -315,21 +432,83 @@
       on('[data-action="refresh"], [data-action="empty-refresh"]', 'click', () => void this.loadTranscriptFromPage());
       on('[data-action="import"], [data-action="empty-import"]', 'click', () => this.openImport());
       on('[data-action="cancel-import"]', 'click', () => this.closeImport());
-      on('[data-action="confirm-import"]', 'click', () => this.confirmImport());
-      on('[data-action="capture-english"]', 'click', () => this.captureEnglishFromPage());
+      on('[data-action="confirm-import"]', 'click', () => void this.confirmImport());
+      on('[data-action="capture-english"]', 'click', () => void this.captureEnglishFromPage());
       on('[data-action="translate"]', 'click', () => void this.translateAll());
       on('[data-action="return-current"]', 'click', () => this.returnToCurrentLine());
       on('[data-setting]', 'click', (event) => {
         const setting = event.currentTarget.dataset.setting;
         if (!(setting in DEFAULT_SETTINGS)) return;
-        this.settings[setting] = !this.settings[setting];
+        void this.toggleSetting(setting);
+      });
+      on('[data-source-language]', 'change', (event) => {
+        this.settings.sourceLanguage = event.currentTarget.value;
         this.saveSettings();
-        this.applySettings();
+        void this.reloadForLanguageChange();
+      });
+      on('[data-target-language]', 'change', (event) => {
+        this.settings.targetLanguage = event.currentTarget.value;
+        this.saveSettings();
+        void this.reloadForLanguageChange();
       });
 
       this.refs.modal.addEventListener('click', (event) => {
         if (event.target === this.refs.modal) this.closeImport();
       }, { signal });
+    }
+
+    populateLanguageControls() {
+      if (!this.refs.sourceLanguage || !this.refs.targetLanguage) return;
+      const addOption = (select, value, label) => {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        select.append(option);
+      };
+      this.refs.sourceLanguage.replaceChildren();
+      addOption(this.refs.sourceLanguage, 'auto', 'Auto-detect');
+      LANGUAGE_OPTIONS.forEach((language) => addOption(this.refs.sourceLanguage, language, languageLabel(language)));
+      this.refs.targetLanguage.replaceChildren();
+      LANGUAGE_OPTIONS.forEach((language) => addOption(this.refs.targetLanguage, language, languageLabel(language)));
+      this.refs.sourceLanguage.value = this.settings.sourceLanguage || 'auto';
+      this.refs.targetLanguage.value = this.settings.targetLanguage || 'en';
+    }
+
+    async toggleSetting(setting) {
+      const next = !this.settings[setting];
+      if (setting === 'onlineMaps' && next) {
+        if (!config.studyMapApiBaseUrl) {
+          this.setStatus('Online maps are not configured in this development build; local mapping is still active.', 'waiting');
+          return;
+        }
+        const permission = await chrome.runtime.sendMessage({ type: STUDY_API_PERMISSION_REQUEST });
+        if (!permission?.ok) {
+          this.setStatus(permission?.error || 'Online-map access was not enabled.', 'error');
+          return;
+        }
+      }
+      this.settings[setting] = next;
+      if (setting === 'loopParagraph' && !next) this.loopIndex = -1;
+      if (setting === 'loopParagraph' && next) this.loopIndex = this.activeIndex;
+      this.saveSettings();
+      this.applySettings();
+      if (setting === 'onlineMaps' && next && this.segments.length) {
+        void this.loadTranscriptFromPage();
+      }
+    }
+
+    async reloadForLanguageChange() {
+      this.translationRun += 1;
+      this.currentStudy = null;
+      this.sourceTrack = null;
+      this.sourceLanguage = this.settings.sourceLanguage === 'auto'
+        ? 'und'
+        : core.normalizeLanguageTag(this.settings.sourceLanguage);
+      this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
+      this.translator?.destroy?.();
+      this.translator = null;
+      this.updateLanguageInterface();
+      await this.loadTranscriptFromPage();
     }
 
     bindPageEvents() {
@@ -432,15 +611,45 @@
     applySettings() {
       if (!this.refs.app) return;
       this.refs.app.classList.toggle('hide-english', !this.settings.showEnglish);
+      this.refs.app.classList.toggle('dictation-mode', Boolean(this.settings.dictationMode));
       document.documentElement.classList.toggle('ecouter-focus-mode', this.settings.focusMode);
       this.shadow.querySelectorAll('[data-setting]').forEach((button) => {
         const enabled = Boolean(this.settings[button.dataset.setting]);
         button.setAttribute('aria-pressed', String(enabled));
         button.classList.toggle('is-on', enabled);
       });
+      const onlineSetting = this.shadow.querySelector('[data-online-setting]');
+      if (onlineSetting) onlineSetting.hidden = !config.studyMapApiBaseUrl;
+      if (this.refs.sourceLanguage) this.refs.sourceLanguage.value = this.settings.sourceLanguage || 'auto';
+      if (this.refs.targetLanguage) this.refs.targetLanguage.value = this.settings.targetLanguage || 'en';
+      this.updateLanguageInterface();
       if (!this.settings.followAudio) this.setBrowsingTranscript(false);
       if (!this.settings.miniPlayer) this.setMiniPlayer(false);
       else if (this.playerPastViewport && !document.fullscreenElement) this.setMiniPlayer(true);
+    }
+
+    updateLanguageInterface() {
+      const source = this.sourceLanguage !== 'und'
+        ? this.sourceLanguage
+        : this.settings.sourceLanguage !== 'auto'
+          ? this.settings.sourceLanguage
+          : 'und';
+      const target = this.settings.targetLanguage || 'en';
+      const sourceName = source === 'und' ? 'Source' : languageLabel(source);
+      const targetName = languageLabel(target);
+      if (this.refs.sourceHeading) this.refs.sourceHeading.textContent = sourceName;
+      if (this.refs.targetHeading) this.refs.targetHeading.textContent = `${targetName} translation`;
+      if (this.refs.targetToggle) this.refs.targetToggle.textContent = targetName;
+      if (this.refs.languageMark) {
+        const sourceCode = source === 'und' ? 'AUTO' : core.primaryLanguage(source).toUpperCase();
+        this.refs.languageMark.textContent = `${sourceCode} / ${core.primaryLanguage(target).toUpperCase()}`;
+      }
+      if (this.refs.translate && !this.refs.translate.disabled) {
+        this.refs.translate.textContent = this.segments.some((segment) => segment.target || segment.english)
+          ? `${targetName} ready`
+          : `Translate to ${targetName}`;
+      }
+      if (this.refs.captureTarget) this.refs.captureTarget.textContent = `Capture ${targetName}`;
     }
 
     connectVideo() {
@@ -483,48 +692,6 @@
       this.frame = 0;
     }
 
-    async readCachedTranscript() {
-      if (!this.currentVideoId) return [];
-      try {
-        const stored = await chrome.storage.local.get(TRANSCRIPT_CACHE_KEY);
-        const entry = stored[TRANSCRIPT_CACHE_KEY]?.[this.currentVideoId];
-        if (!entry?.segments?.length) return [];
-        this.captionMetadata = entry.metadata || null;
-        this.paragraphSource = entry.paragraphSource || 'local-cache';
-        return core.normalizeSegments(entry.segments, this.video?.duration);
-      } catch (error) {
-        console.warn('Écouter could not read its local transcript cache.', error);
-        return [];
-      }
-    }
-
-    async cacheTranscript(segments) {
-      if (!this.currentVideoId || !segments.length) return;
-      try {
-        const stored = await chrome.storage.local.get(TRANSCRIPT_CACHE_KEY);
-        const cache = stored[TRANSCRIPT_CACHE_KEY] || {};
-        cache[this.currentVideoId] = {
-          updatedAt: Date.now(),
-          metadata: this.captionMetadata || {
-            videoId: this.currentVideoId,
-            title: this.refs.title?.textContent || '',
-            channelId: '',
-            channelName: '',
-          },
-          paragraphSource: this.paragraphSource,
-          segments,
-        };
-        const trimmed = Object.fromEntries(
-          Object.entries(cache)
-            .sort(([, left], [, right]) => (right.updatedAt || 0) - (left.updatedAt || 0))
-            .slice(0, TRANSCRIPT_CACHE_LIMIT),
-        );
-        await chrome.storage.local.set({ [TRANSCRIPT_CACHE_KEY]: trimmed });
-      } catch (error) {
-        console.warn('Écouter could not save this transcript locally.', error);
-      }
-    }
-
     async readSupportedTimingMap() {
       if (!this.currentVideoId) return null;
       if (!channelTimingMapPromise) {
@@ -540,7 +707,8 @@
           });
       }
       const map = await channelTimingMapPromise;
-      return map?.videos?.[this.currentVideoId] || null;
+      const videoMap = map?.videos?.[this.currentVideoId];
+      return videoMap ? { ...videoMap, schemaVersion: map.schemaVersion } : null;
     }
 
     async requestCaptionMetadata() {
@@ -565,6 +733,38 @@
         .sort((left, right) => Number(left.kind === 'asr') - Number(right.kind === 'asr'))[0] || null;
     }
 
+    chooseSourceTrack(metadata) {
+      const tracks = metadata?.tracks || [];
+      const requested = this.settings.sourceLanguage || 'auto';
+      if (requested !== 'auto') return this.chooseCaptionTrack(tracks, requested);
+      return tracks.find((track) => track.vssId && track.vssId === metadata.selectedVssId)
+        || (metadata.selectedLanguage ? this.chooseCaptionTrack(tracks, metadata.selectedLanguage) : null)
+        || (metadata.defaultAudioLanguage ? this.chooseCaptionTrack(tracks, metadata.defaultAudioLanguage) : null)
+        || tracks.find((track) => track.isDefault)
+        || tracks[0]
+        || null;
+    }
+
+    async detectSourceLanguage(segments) {
+      const configured = this.settings.sourceLanguage || 'auto';
+      if (configured !== 'auto') return core.normalizeLanguageTag(configured);
+      const fromTrack = this.sourceTrack?.languageCode || this.captionMetadata?.selectedLanguage;
+      if (fromTrack) return core.normalizeLanguageTag(fromTrack);
+      const DetectorApi = globalThis.LanguageDetector;
+      if (!DetectorApi || !segments.length) return 'und';
+      try {
+        const availability = await DetectorApi.availability();
+        if (!['available', 'readily'].includes(availability)) return 'und';
+        const detector = await DetectorApi.create();
+        const sample = segments.slice(0, 12).map((segment) => segment.source).join(' ').slice(0, 4000);
+        const result = await detector.detect(sample);
+        detector.destroy?.();
+        return core.normalizeLanguageTag(result?.[0]?.detectedLanguage || 'und');
+      } catch {
+        return 'und';
+      }
+    }
+
     async fetchCaptionTrack(track, targetLanguage = '') {
       const url = new URL(track.baseUrl);
       url.searchParams.set('fmt', 'json3');
@@ -581,31 +781,46 @@
       if (!metadata) return [];
       this.captionMetadata = metadata;
 
-      const frenchTrack = this.chooseCaptionTrack(metadata.tracks, 'fr');
-      this.setStatus('Loading timestamped French cues from YouTube…', 'working');
-      let french = core.parseYoutubeTranscriptResponse(metadata.transcript);
-      if (!french.length && frenchTrack) {
+      const sourceTrack = this.chooseSourceTrack(metadata);
+      this.sourceTrack = sourceTrack;
+      this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
+      const sourceLabel = this.settings.sourceLanguage === 'auto'
+        ? sourceTrack?.name || 'source-language'
+        : languageLabel(this.settings.sourceLanguage);
+      this.setStatus(`Loading timestamped ${sourceLabel} cues from YouTube…`, 'working');
+      let source = [];
+      if (sourceTrack) {
         try {
-          french = await this.fetchCaptionTrack(frenchTrack);
+          source = await this.fetchCaptionTrack(sourceTrack);
         } catch (error) {
-          const transcriptReason = metadata.transcript
-            ? 'the transcript response contained no readable cue rows'
-            : metadata.transcriptError || 'the transcript endpoint was unavailable';
-          throw new Error(`${transcriptReason}; ${error.message}`);
+          console.debug('Écouter is falling back from the caption track to YouTube’s transcript response.', error);
         }
       }
-      if (!french.length) return [];
+      if (!source.length) source = core.parseYoutubeTranscriptResponse(metadata.transcript);
+      if (!source.length && sourceTrack) {
+        const transcriptReason = metadata.transcript
+          ? 'the transcript response contained no readable cue rows'
+          : metadata.transcriptError || 'the transcript endpoint was unavailable';
+        throw new Error(transcriptReason);
+      }
+      if (!source.length) return [];
 
-      let english = [];
-      const englishTrack = this.chooseCaptionTrack(metadata.tracks, 'en');
+      this.sourceLanguage = await this.detectSourceLanguage(source);
+      this.updateLanguageInterface();
+      let target = [];
+      const targetTrack = this.chooseCaptionTrack(metadata.tracks, this.targetLanguage);
       try {
-        if (englishTrack) english = await this.fetchCaptionTrack(englishTrack);
-        else if (frenchTrack?.isTranslatable) english = await this.fetchCaptionTrack(frenchTrack, 'en');
+        if (targetTrack && targetTrack !== sourceTrack) target = await this.fetchCaptionTrack(targetTrack);
+        else if (sourceTrack && core.primaryLanguage(this.sourceLanguage) !== core.primaryLanguage(this.targetLanguage)) {
+          // YouTube often serves translated tracks even when isTranslatable is
+          // absent from a newer player response, so the request is worth trying.
+          target = await this.fetchCaptionTrack(sourceTrack, this.targetLanguage);
+        }
       } catch (error) {
-        console.warn('Écouter loaded French cues but not the optional English track.', error);
+        console.warn('Écouter loaded source cues but not the optional target-language track.', error);
       }
 
-      return english.length ? core.alignTranslationSegments(french, english) : french;
+      return target.length ? core.alignTranslationSegments(source, target) : source;
     }
 
     findTranscriptRoot() {
@@ -768,101 +983,125 @@
       if (!this.active) return;
       const run = ++this.translationRun;
       this.setStatus('Finding this video’s transcript…', 'working');
-      let segments = preferCache ? await this.readCachedTranscript() : [];
-      let source = segments.length ? 'cache' : '';
-      if (!this.active || run !== this.translationRun) return;
+      let cues = [];
 
-      if (!segments.length) {
-        try {
-          segments = await this.loadCaptionsFromPlayer();
-          if (segments.length) source = 'player';
-        } catch (error) {
-          console.debug('Écouter is switching to YouTube’s visible transcript.', error);
-        }
+      try {
+        cues = await this.loadCaptionsFromPlayer();
+      } catch (error) {
+        console.debug('Écouter is switching to YouTube’s visible transcript.', error);
       }
       if (!this.active || run !== this.translationRun) return;
 
-      if (!segments.length) segments = this.extractTranscriptFromPage();
-      if (!segments.length) {
+      if (!cues.length) cues = this.extractTranscriptFromPage();
+      if (!cues.length) {
         const opened = await this.openTranscriptPanel();
         if (!this.active || run !== this.translationRun) return;
         if (opened) {
           await delay(350);
-          segments = this.extractTranscriptFromPage();
+          cues = this.extractTranscriptFromPage();
         }
       }
-      if (!segments.length) {
+      if (!cues.length) {
         this.segments = [];
+        this.currentStudy = null;
         this.renderRows();
         this.setStatus('No transcript is available for this video. You can paste an SRT/VTT file instead.', 'waiting');
         return;
       }
-      if (source !== 'cache') {
-        const timingMap = await this.readSupportedTimingMap();
-        if (!this.active || run !== this.translationRun) return;
-        const mapped = timingMap ? core.applyParagraphTimingMap(segments, timingMap) : [];
-        if (mapped.length) {
-          segments = mapped;
-          this.paragraphSource = 'leo-timing-map';
-        } else {
-          segments = core.groupSegmentsIntoParagraphs(segments);
-          this.paragraphSource = timingMap ? 'local-fallback-word-count-changed' : 'local-fallback';
-        }
+      if (this.sourceLanguage === 'und') {
+        this.sourceLanguage = await this.detectSourceLanguage(cues);
       }
-      this.segments = segments;
+      this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
+      this.updateLanguageInterface();
+      const timingMap = await this.readSupportedTimingMap();
+      if (!this.active || run !== this.translationRun) return;
+      const study = await this.pipeline.prepare({
+        provider: 'youtube',
+        mediaId: this.currentVideoId,
+        trackId: this.sourceTrack?.vssId || this.sourceTrack?.languageCode || this.sourceLanguage,
+        title: this.captionMetadata?.title || this.refs.title?.textContent || '',
+        sourceLanguage: this.sourceLanguage,
+        targetLanguage: this.targetLanguage,
+        cues,
+        timingMap,
+        allowRemote: Boolean(this.settings.onlineMaps && config.studyMapApiBaseUrl),
+        translationSource: cues.some((cue) => cue.target) ? 'youtube-caption-track' : '',
+      });
+      if (!this.active || run !== this.translationRun) return;
+      this.currentStudy = study;
+      this.paragraphSource = study.paragraphSource;
+      this.segments = study.paragraphs;
       this.renderRows();
-      if (source !== 'cache') void this.cacheTranscript(segments);
       const channel = this.captionMetadata?.channelName ? ` from ${this.captionMetadata.channelName}` : '';
-      const bilingual = segments.some((segment) => segment.english);
-      const method = this.paragraphSource === 'leo-timing-map'
-        ? ' using the local Leo timing map'
-        : this.paragraphSource === 'local-cache'
-          ? ' from the local cache'
-          : ' locally';
-      this.setStatus(`${segments.length} ${bilingual ? 'bilingual' : 'French'} paragraphs built${channel}${method}.`, 'ready');
+      const bilingual = this.segments.some((segment) => segment.target);
+      const method = this.paragraphSource === 'bundled-timing-map'
+        ? ' using the compatible bundled timing map'
+        : study.translationSource === 'online-cache'
+          ? ' with a reusable online translation map'
+          : study.translationSource === 'local-cache'
+            ? ' with a fingerprinted local translation map'
+            : ' with the reusable local pipeline';
+      this.setStatus(`${this.segments.length} ${bilingual ? 'bilingual' : languageLabel(this.sourceLanguage)} paragraphs built${channel}${method}.`, 'ready');
+      if (!bilingual) void this.fillMissingTranslation();
     }
 
-    captureEnglishFromPage() {
+    async captureEnglishFromPage() {
+      const targetName = languageLabel(this.targetLanguage);
       if (!this.segments.length) {
-        this.setStatus('Load the French transcript before capturing an English track.', 'error');
+        this.setStatus(`Load the source transcript before capturing a ${targetName} track.`, 'error');
         return;
       }
-      const englishRows = this.extractTranscriptFromPage();
-      if (!englishRows.length) {
-        this.setStatus('No English transcript rows are currently visible in YouTube.', 'error');
+      const targetRows = this.extractTranscriptFromPage();
+      if (!targetRows.length) {
+        this.setStatus(`No ${targetName} transcript rows are currently visible in YouTube.`, 'error');
         return;
       }
 
-      const previousEnglish = this.segments.map((segment) => segment.english);
-      const previousEnglishWords = this.segments.map((segment) => segment.englishWords);
-      const aligned = core.alignTranslationSegments(this.segments, englishRows);
+      const previousTarget = this.segments.map((segment) => segment.target);
+      const previousTargetWords = this.segments.map((segment) => segment.targetWords);
+      const aligned = core.alignTranslationSegments(this.segments, targetRows);
       let matched = 0;
       let unchanged = 0;
       this.segments.forEach((segment, index) => {
-        const translation = aligned[index]?.english || '';
+        const translation = aligned[index]?.target || '';
         if (!translation) return;
-        if (translation.toLocaleLowerCase('fr') === segment.french.toLocaleLowerCase('fr')) unchanged += 1;
+        if (translation.toLocaleLowerCase(this.sourceLanguage) === segment.source.toLocaleLowerCase(this.sourceLanguage)) unchanged += 1;
+        segment.target = translation;
         segment.english = translation;
-        segment.englishWords = englishRows.filter((candidate) => (
+        segment.targetWords = targetRows.filter((candidate) => (
           candidate.start < segment.end - 0.001 && candidate.end > segment.start + 0.001
-        )).flatMap((candidate) => core.buildWordCues(candidate.french, candidate.start, candidate.end));
+        )).flatMap((candidate) => core.buildWordCues(
+          candidate.source,
+          candidate.start,
+          candidate.end,
+          this.targetLanguage,
+        ));
+        segment.englishWords = segment.targetWords;
         this.refreshEnglishRow(index);
         matched += 1;
       });
 
       if (!matched) {
-        this.setStatus('The visible English rows did not match the French timestamps.', 'error');
+        this.setStatus(`The visible ${targetName} rows did not match the source timestamps.`, 'error');
       } else if (unchanged / matched > 0.7) {
         this.segments.forEach((segment, index) => {
-          segment.english = previousEnglish[index];
-          segment.englishWords = previousEnglishWords[index];
+          segment.target = previousTarget[index];
+          segment.english = previousTarget[index];
+          segment.targetWords = previousTargetWords[index];
+          segment.englishWords = previousTargetWords[index];
         });
         this.segments.forEach((_, index) => this.refreshEnglishRow(index));
-        this.setStatus('The transcript still appears to be French. Select an English track in YouTube, then capture again.', 'error');
+        this.setStatus(`The transcript still appears to be ${languageLabel(this.sourceLanguage)}. Select a ${targetName} track in YouTube, then capture again.`, 'error');
       } else {
-        this.setStatus(`${matched} English rows captured and aligned locally by timestamp.`, 'ready');
-        this.refs.translate.textContent = 'English ready';
-        void this.cacheTranscript(this.segments);
+        this.setStatus(`${matched} ${targetName} rows captured and aligned locally by timestamp.`, 'ready');
+        this.refs.translate.textContent = `${targetName} ready`;
+        if (this.currentStudy) {
+          this.currentStudy = await this.pipeline.saveTranslations(
+            this.currentStudy,
+            this.segments.map((segment) => segment.target),
+            'youtube-visible-track',
+          );
+        }
       }
     }
 
@@ -873,11 +1112,13 @@
       this.activeIndex = -1;
       this.activeFrenchIndex = -1;
       this.activeEnglishIndex = -1;
+      this.loopIndex = -1;
       this.refs.empty.hidden = this.segments.length > 0;
       this.refs.translate.disabled = this.segments.length === 0;
-      this.refs.translate.textContent = this.segments.some((segment) => segment.english)
-        ? 'English ready'
-        : 'Translate to English';
+      const targetName = languageLabel(this.targetLanguage);
+      this.refs.translate.textContent = this.segments.some((segment) => segment.target)
+        ? `${targetName} ready`
+        : `Translate to ${targetName}`;
 
       const fragment = document.createDocumentFragment();
       this.segments.forEach((segment, index) => {
@@ -893,20 +1134,22 @@
         time.addEventListener('click', () => this.seek(segment.start), { signal: this.abort.signal });
 
         const french = document.createElement('p');
-        french.className = 'french-cell';
-        french.lang = 'fr';
+        french.className = 'french-cell source-cell';
+        french.lang = this.sourceLanguage;
         const frenchWords = Array.isArray(segment.words) && segment.words.length
           ? segment.words
-          : core.buildWordCues(segment.french, segment.start, segment.end);
-        const frenchElements = this.appendWordButtons(french, frenchWords);
+          : core.buildWordCues(segment.source, segment.start, segment.end, this.sourceLanguage);
+        const frenchElements = this.appendWordButtons(french, frenchWords, this.sourceLanguage);
+
+        const dictation = this.createDictationCell(segment, index, row);
 
         const english = document.createElement('p');
         english.className = 'english-cell english-column';
-        english.lang = 'en';
+        english.lang = this.targetLanguage;
         const englishWords = this.englishWordCues(segment);
         const englishElements = this.fillEnglishCell(english, segment, englishWords);
 
-        row.append(time, french, english);
+        row.append(time, french, dictation, english);
         fragment.append(row);
         this.rows.push({ row, segment, french, english, frenchWords, frenchElements, englishWords, englishElements });
       });
@@ -915,7 +1158,70 @@
       this.updatePlayback();
     }
 
-    appendWordButtons(container, cues) {
+    createDictationCell(segment, index, row) {
+      const container = document.createElement('div');
+      container.className = 'dictation-cell';
+      const input = document.createElement('textarea');
+      input.rows = 3;
+      input.lang = this.sourceLanguage;
+      input.placeholder = `Type what you hear in ${languageLabel(this.sourceLanguage)}…`;
+      input.setAttribute('aria-label', `Dictation answer for paragraph ${index + 1}`);
+      const actions = document.createElement('div');
+      actions.className = 'dictation-actions';
+      const check = document.createElement('button');
+      check.type = 'button';
+      check.textContent = 'Check';
+      const reveal = document.createElement('button');
+      reveal.type = 'button';
+      reveal.textContent = 'Reveal';
+      const result = document.createElement('span');
+      result.className = 'dictation-result';
+      result.setAttribute('role', 'status');
+      check.addEventListener('click', () => void this.checkDictation(segment, index, input, result), {
+        signal: this.abort.signal,
+      });
+      reveal.addEventListener('click', () => {
+        const showing = row.classList.toggle('show-answer');
+        reveal.textContent = showing ? 'Hide answer' : 'Reveal';
+      }, { signal: this.abort.signal });
+      input.addEventListener('keydown', (event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+          event.preventDefault();
+          void this.checkDictation(segment, index, input, result);
+        }
+      }, { signal: this.abort.signal });
+      actions.append(check, reveal, result);
+      container.append(input, actions);
+      return container;
+    }
+
+    async checkDictation(segment, index, input, result) {
+      const score = core.scoreDictation(segment.source, input.value, this.sourceLanguage);
+      result.textContent = `${score.accuracy}%`;
+      result.dataset.tone = score.accuracy >= 90 ? 'great' : score.accuracy >= 65 ? 'close' : 'retry';
+      if (!this.currentStudy?.baseMap?.id) return;
+      try {
+        const stored = await chrome.storage.local.get(DICTATION_PROGRESS_KEY);
+        const progress = stored[DICTATION_PROGRESS_KEY] || {};
+        const key = `${this.currentStudy.baseMap.id}:${index}`;
+        const previous = progress[key] || { attempts: 0, bestAccuracy: 0 };
+        progress[key] = {
+          attempts: previous.attempts + 1,
+          bestAccuracy: Math.max(previous.bestAccuracy, score.accuracy),
+          updatedAt: Date.now(),
+        };
+        const trimmed = Object.fromEntries(
+          Object.entries(progress)
+            .sort(([, left], [, right]) => (right.updatedAt || 0) - (left.updatedAt || 0))
+            .slice(0, 400),
+        );
+        await chrome.storage.local.set({ [DICTATION_PROGRESS_KEY]: trimmed });
+      } catch (error) {
+        console.warn('Écouter could not save dictation progress.', error);
+      }
+    }
+
+    appendWordButtons(container, cues, language = 'und') {
       return cues.map((cue) => {
         const button = document.createElement('button');
         button.type = 'button';
@@ -923,26 +1229,27 @@
         button.textContent = cue.word;
         button.title = `Play from ${this.formatTime(cue.start)}`;
         button.addEventListener('click', () => this.seek(cue.start), { signal: this.abort.signal });
-        container.append(button, ' ');
+        container.append(button);
+        if (!['zh', 'ja', 'th'].includes(core.primaryLanguage(language))) container.append(' ');
         return button;
       });
     }
 
     englishWordCues(segment) {
-      return Array.isArray(segment.englishWords) && segment.englishWords.length
-        ? segment.englishWords
-        : core.buildWordCues(segment.english, segment.start, segment.end);
+      return Array.isArray(segment.targetWords) && segment.targetWords.length
+        ? segment.targetWords
+        : core.buildWordCues(segment.target, segment.start, segment.end, this.targetLanguage);
     }
 
     fillEnglishCell(container, segment, cues = this.englishWordCues(segment)) {
-      if (!segment.english) {
+      if (!segment.target) {
         const placeholder = document.createElement('span');
         placeholder.className = 'translation-placeholder';
-        placeholder.textContent = 'English translation will appear here.';
+        placeholder.textContent = `${languageLabel(this.targetLanguage)} translation will appear here.`;
         container.append(placeholder);
         return [];
       }
-      return this.appendWordButtons(container, cues);
+      return this.appendWordButtons(container, cues, this.targetLanguage);
     }
 
     refreshEnglishRow(index) {
@@ -957,6 +1264,11 @@
     updatePlayback() {
       if (!this.video || !this.segments.length) return;
       const time = this.video.currentTime;
+      const loopSegment = this.segments[this.loopIndex];
+      if (this.settings.loopParagraph && loopSegment && time >= loopSegment.end - 0.03) {
+        this.video.currentTime = loopSegment.start;
+        return;
+      }
       const nextIndex = core.findActiveIndex(this.segments, time);
       if (nextIndex !== this.activeIndex) {
         const previous = this.rows[this.activeIndex];
@@ -966,6 +1278,7 @@
         this.activeIndex = nextIndex;
         this.activeFrenchIndex = -1;
         this.activeEnglishIndex = -1;
+        if (this.settings.loopParagraph && nextIndex >= 0) this.loopIndex = nextIndex;
         const current = this.rows[nextIndex];
         current?.row.classList.add('is-active');
         this.rows.forEach((model, index) => {
@@ -1000,6 +1313,7 @@
 
     seek(time) {
       if (!this.video || !Number.isFinite(time)) return;
+      if (this.settings.loopParagraph) this.loopIndex = core.findActiveIndex(this.segments, time);
       this.video.currentTime = Math.max(0, Math.min(time, this.video.duration || time));
       this.setBrowsingTranscript(false);
       const playResult = this.video.play();
@@ -1022,12 +1336,51 @@
       });
     }
 
-    async translateAll() {
-      if (!this.segments.length) return;
+    async fillMissingTranslation() {
+      const completedLocally = await this.translateAll({ automatic: true });
+      if (!completedLocally && this.settings.onlineMaps && config.studyMapApiBaseUrl) {
+        await this.requestRemoteTranslation();
+      }
+    }
+
+    async requestRemoteTranslation() {
+      if (!this.currentStudy || !this.settings.onlineMaps || !config.studyMapApiBaseUrl) return false;
+      this.setStatus(`Checking the online map service for ${languageLabel(this.targetLanguage)}…`, 'working');
+      try {
+        const response = await this.pipeline.requestRemoteTranslation(this.currentStudy);
+        if (!response?.study) {
+          this.setStatus('The translation job is queued. The local transcript remains ready while it finishes.', 'waiting');
+          return false;
+        }
+        this.currentStudy = response.study;
+        this.segments = response.study.paragraphs;
+        this.renderRows();
+        this.setStatus(`${this.segments.length} bilingual paragraphs loaded from the reusable online pipeline.`, 'ready');
+        return true;
+      } catch (error) {
+        console.warn('Écouter online translation failed; local study mode remains available.', error);
+        this.setStatus(`Online translation is unavailable: ${error?.message || 'unknown error'}`, 'error');
+        return false;
+      }
+    }
+
+    async translateAll({ automatic = false } = {}) {
+      if (!this.segments.length) return false;
+      const sourceName = languageLabel(this.sourceLanguage);
+      const targetName = languageLabel(this.targetLanguage);
+      if (this.sourceLanguage === 'und') {
+        if (!automatic) this.setStatus('Choose the transcript language before translating.', 'error');
+        return false;
+      }
+      if (core.primaryLanguage(this.sourceLanguage) === core.primaryLanguage(this.targetLanguage)) {
+        if (!automatic) this.setStatus('Choose a target language different from the transcript language.', 'error');
+        return false;
+      }
       const TranslatorApi = globalThis.Translator;
       if (!TranslatorApi) {
-        this.setStatus('On-device translation is unavailable. Select English in YouTube’s transcript menu, then choose Capture English.', 'error');
-        return;
+        if (!automatic && this.settings.onlineMaps) return this.requestRemoteTranslation();
+        if (!automatic) this.setStatus(`On-device translation is unavailable. Select ${targetName} in YouTube’s transcript menu, then choose Capture ${targetName}.`, 'error');
+        return false;
       }
 
       const run = ++this.translationRun;
@@ -1036,14 +1389,19 @@
 
       try {
         if (!this.translator) {
-          const availability = await TranslatorApi.availability({ sourceLanguage: 'fr', targetLanguage: 'en' });
+          const availability = await TranslatorApi.availability({
+            sourceLanguage: this.sourceLanguage,
+            targetLanguage: this.targetLanguage,
+          });
           if (availability === 'unavailable' || availability === 'no') {
-            throw new Error('French to English translation is unavailable in this Chrome installation.');
+            if (automatic) return false;
+            throw new Error(`${sourceName} to ${targetName} translation is unavailable in this Chrome installation.`);
           }
-          this.setStatus('Preparing Chrome’s on-device French–English language pack…', 'working');
+          if (automatic && !['available', 'readily'].includes(availability)) return false;
+          this.setStatus(`Preparing Chrome’s on-device ${sourceName}–${targetName} language pack…`, 'working');
           const translator = await TranslatorApi.create({
-            sourceLanguage: 'fr',
-            targetLanguage: 'en',
+            sourceLanguage: this.sourceLanguage,
+            targetLanguage: this.targetLanguage,
             monitor: (monitor) => {
               monitor.addEventListener('downloadprogress', (event) => {
                 const percent = Math.round(Number(event.loaded || 0) * 100);
@@ -1061,9 +1419,11 @@
         for (let index = 0; index < this.segments.length; index += 1) {
           if (!this.active || run !== this.translationRun) return;
           const segment = this.segments[index];
-          if (!segment.english) {
-            segment.english = String(await this.translator.translate(segment.french)).trim();
-            segment.englishWords = [];
+          if (!segment.target) {
+            segment.target = String(await this.translator.translate(segment.source)).trim();
+            segment.english = segment.target;
+            segment.targetWords = [];
+            segment.englishWords = segment.targetWords;
             this.refreshEnglishRow(index);
           }
           const percent = Math.round(((index + 1) / this.segments.length) * 100);
@@ -1071,15 +1431,30 @@
           this.setStatus(`Translating locally… ${index + 1} of ${this.segments.length} paragraphs`, 'working');
         }
 
+        if (this.currentStudy) {
+          this.currentStudy = await this.pipeline.saveTranslations(
+            this.currentStudy,
+            this.segments.map((segment) => segment.target),
+            'chrome-on-device',
+          );
+          this.segments = this.currentStudy.paragraphs;
+          this.renderRows();
+        }
         this.setStatus(`${this.segments.length} bilingual paragraphs ready. Translation stayed on this device.`, 'ready');
-        this.refs.translate.textContent = 'English ready';
-        void this.cacheTranscript(this.segments);
+        this.refs.translate.textContent = `${targetName} ready`;
+        return true;
       } catch (error) {
         console.error('Écouter translation failed.', error);
-        this.setStatus(error?.message || 'The on-device translation could not be completed.', 'error');
-        this.refs.translate.textContent = 'Try translation again';
+        if (!automatic) {
+          this.setStatus(error?.message || 'The on-device translation could not be completed.', 'error');
+          this.refs.translate.textContent = 'Try translation again';
+        }
+        return false;
       } finally {
-        if (this.active && run === this.translationRun) this.refs.translate.disabled = false;
+        if (this.active && run === this.translationRun) {
+          this.refs.translate.disabled = false;
+          this.updateLanguageInterface();
+        }
       }
     }
 
@@ -1094,19 +1469,33 @@
       this.refs.importError.textContent = '';
     }
 
-    confirmImport() {
+    async confirmImport() {
       const cues = core.parseCaptionFile(this.refs.importText.value, this.video?.duration);
       if (!cues.length) {
-        this.refs.importError.textContent = 'No valid timestamps and French caption rows were found.';
+        this.refs.importError.textContent = 'No valid timestamps and caption rows were found.';
         return;
       }
-      const segments = core.groupSegmentsIntoParagraphs(cues);
       this.translationRun += 1;
-      this.segments = segments;
+      this.sourceTrack = null;
+      this.sourceLanguage = await this.detectSourceLanguage(cues);
+      this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
+      this.currentStudy = await this.pipeline.prepare({
+        provider: 'local-import',
+        mediaId: this.currentVideoId,
+        trackId: 'manual',
+        title: this.refs.title?.textContent || '',
+        sourceLanguage: this.sourceLanguage,
+        targetLanguage: this.targetLanguage,
+        cues,
+        allowRemote: Boolean(this.settings.onlineMaps && config.studyMapApiBaseUrl),
+      });
+      this.segments = this.currentStudy.paragraphs;
+      this.paragraphSource = this.currentStudy.paragraphSource;
       this.renderRows();
       this.closeImport();
-      this.setStatus(`${segments.length} imported French paragraphs built locally. Choose Translate to add English.`, 'ready');
-      void this.cacheTranscript(this.segments);
+      this.updateLanguageInterface();
+      this.setStatus(`${this.segments.length} imported ${languageLabel(this.sourceLanguage)} paragraphs built locally. Choose Translate to add ${languageLabel(this.targetLanguage)}.`, 'ready');
+      if (!this.segments.some((segment) => segment.target)) void this.fillMissingTranslation();
     }
 
     observePlayer() {
@@ -1174,6 +1563,12 @@
       this.currentVideoId = videoId;
       this.captionMetadata = null;
       this.paragraphSource = '';
+      this.currentStudy = null;
+      this.sourceTrack = null;
+      this.sourceLanguage = this.settings.sourceLanguage === 'auto'
+        ? 'und'
+        : core.normalizeLanguageTag(this.settings.sourceLanguage);
+      this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
       this.translationRun += 1;
       this.segments = [];
       this.renderRows();

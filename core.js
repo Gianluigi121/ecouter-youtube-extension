@@ -5,6 +5,25 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function createEcouterCore() {
   'use strict';
 
+  const BASE_MAP_SCHEMA_VERSION = 2;
+  const MAPPING_ALGORITHM_VERSION = 'paragraph-v2';
+  const TRANSLATION_MAP_SCHEMA_VERSION = 1;
+  const TRANSLATION_MODEL_VERSION = 'provider-v1';
+
+  function normalizeLanguageTag(value, fallback = 'und') {
+    const candidate = String(value || '').trim().replace(/_/g, '-');
+    if (!candidate) return fallback;
+    try {
+      return Intl.getCanonicalLocales(candidate)[0] || fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function primaryLanguage(value) {
+    return normalizeLanguageTag(value).split('-')[0].toLocaleLowerCase('en');
+  }
+
   function parseTimestamp(value) {
     if (typeof value !== 'string') return Number.NaN;
     const cleaned = value.trim().replace(',', '.');
@@ -56,16 +75,22 @@
       .map((segment) => ({
         start: Number(segment.start),
         end: Number(segment.end),
-        french: decodeCaptionText(String(segment.french || segment.text || '')),
-        english: segment.english ? decodeCaptionText(String(segment.english)) : '',
+        source: decodeCaptionText(String(segment.source || segment.french || segment.text || '')),
+        target: segment.target || segment.translation || segment.english
+          ? decodeCaptionText(String(segment.target || segment.translation || segment.english))
+          : '',
         words: Array.isArray(segment.words) ? segment.words : undefined,
-        englishWords: Array.isArray(segment.englishWords) ? segment.englishWords : undefined,
+        targetWords: Array.isArray(segment.targetWords)
+          ? segment.targetWords
+          : Array.isArray(segment.englishWords)
+            ? segment.englishWords
+            : undefined,
         sourceCueCount: Number(segment.sourceCueCount),
       }))
-      .filter((segment) => Number.isFinite(segment.start) && segment.start >= 0 && segment.french)
+      .filter((segment) => Number.isFinite(segment.start) && segment.start >= 0 && segment.source)
       .sort((left, right) => left.start - right.start)
       .filter((segment) => {
-        const key = `${segment.start.toFixed(3)}\u0000${segment.french}`;
+        const key = `${segment.start.toFixed(3)}\u0000${segment.source}`;
         if (seen.has(key)) return false;
         seen.add(key);
         return true;
@@ -85,11 +110,18 @@
         id: `segment-${index + 1}`,
         start: segment.start,
         end,
-        french: segment.french,
-        english: segment.english,
+        source: segment.source,
+        target: segment.target,
+        // These aliases keep existing cached data and the original UI build
+        // compatible while the reusable pipeline uses neutral field names.
+        french: segment.source,
+        english: segment.target,
       };
       if (Array.isArray(segment.words)) normalized.words = segment.words;
-      if (Array.isArray(segment.englishWords)) normalized.englishWords = segment.englishWords;
+      if (Array.isArray(segment.targetWords)) {
+        normalized.targetWords = segment.targetWords;
+        normalized.englishWords = segment.targetWords;
+      }
       if (Number.isFinite(segment.sourceCueCount)) {
         normalized.sourceCueCount = segment.sourceCueCount;
       }
@@ -254,20 +286,42 @@
       }
 
       const seen = new Set();
-      const english = matches.map((match) => match.english || match.french || match.text || '')
+      const target = matches.map((match) => (
+        match.target || match.translation || match.english || match.source || match.french || match.text || ''
+      ))
         .map((text) => decodeCaptionText(String(text)))
         .filter((text) => text && !seen.has(text) && seen.add(text))
         .join(' ');
-      return { ...source, english };
+      return { ...source, target, english: target };
     });
   }
 
-  function wordTokens(text) {
-    return String(text || '').trim().match(/\S+/g) || [];
+  function wordTokens(text, language = 'und') {
+    const value = String(text || '').trim();
+    if (!value) return [];
+    const languageCode = primaryLanguage(language);
+    if (!['zh', 'ja', 'th'].includes(languageCode) || /\s/u.test(value)) {
+      return value.match(/\S+/gu) || [];
+    }
+    if (typeof Intl.Segmenter !== 'function') return Array.from(value);
+    const output = [];
+    for (const part of new Intl.Segmenter(languageCode, { granularity: 'word' }).segment(value)) {
+      const token = String(part.segment || '');
+      if (!token.trim()) continue;
+      if (part.isWordLike || !output.length) output.push(token);
+      else output[output.length - 1] += token;
+    }
+    return output;
   }
 
-  function buildWordCues(text, start, end) {
-    const tokens = wordTokens(text);
+  function joinWordTokens(tokens, language = 'und') {
+    return ['zh', 'ja', 'th'].includes(primaryLanguage(language))
+      ? tokens.join('')
+      : tokens.join(' ');
+  }
+
+  function buildWordCues(text, start, end, language = 'und') {
+    const tokens = wordTokens(text, language);
     if (!tokens.length) return [];
     const safeStart = Number.isFinite(start) ? start : 0;
     const safeEnd = Number.isFinite(end) && end > safeStart ? end : safeStart + 0.2;
@@ -285,50 +339,117 @@
     });
   }
 
-  function groupSegmentsIntoParagraphs(inputSegments, options = {}) {
+  function splitOversizedSegments(inputSegments, options = {}) {
+    const maxWords = Math.max(8, Number(options.maxWords) || 68);
+    const maxDuration = Math.max(6, Number(options.maxDuration) || 38);
+    const sourceLanguage = normalizeLanguageTag(options.sourceLanguage);
+    const targetLanguage = normalizeLanguageTag(options.targetLanguage);
     const segments = normalizeSegments(inputSegments);
-    if (!segments.length) return [];
+    const output = [];
+
+    segments.forEach((segment) => {
+      const sourceWords = Array.isArray(segment.words) && segment.words.length
+        ? segment.words
+        : buildWordCues(segment.source, segment.start, segment.end, sourceLanguage);
+      const needsSplit = sourceWords.length > maxWords || segment.end - segment.start > maxDuration;
+      if (!needsSplit || sourceWords.length < 2) {
+        output.push(segment);
+        return;
+      }
+
+      const targetWords = segment.target
+        ? Array.isArray(segment.targetWords) && segment.targetWords.length
+          ? segment.targetWords
+          : buildWordCues(segment.target, segment.start, segment.end, targetLanguage)
+        : [];
+      const durationChunks = Math.max(1, Math.ceil((segment.end - segment.start) / maxDuration));
+      const chunkWordLimit = Math.min(maxWords, Math.max(1, Math.ceil(sourceWords.length / durationChunks)));
+      let offset = 0;
+      while (offset < sourceWords.length) {
+        let endOffset = Math.min(sourceWords.length, offset + chunkWordLimit);
+        const minimumBoundary = Math.min(endOffset, offset + Math.max(4, Math.floor(chunkWordLimit * 0.55)));
+        for (let index = endOffset - 1; index >= minimumBoundary; index -= 1) {
+          if (/[.!?…](?:["'’”»\])]+)?$/u.test(sourceWords[index].word)) {
+            endOffset = index + 1;
+            break;
+          }
+        }
+        const slice = sourceWords.slice(offset, endOffset);
+        const start = slice[0].start;
+        const end = slice[slice.length - 1].end;
+        const translatedSlice = targetWords.filter((word) => word.start < end && word.end > start);
+        const sourceText = joinWordTokens(slice.map((word) => word.word), sourceLanguage);
+        const targetText = joinWordTokens(translatedSlice.map((word) => word.word), targetLanguage);
+        output.push({
+          start,
+          end,
+          source: sourceText,
+          target: targetText,
+          words: slice,
+          targetWords: translatedSlice,
+          sourceCueCount: segment.sourceCueCount || 1,
+        });
+        offset = endOffset;
+      }
+    });
+
+    return normalizeSegments(output);
+  }
+
+  function groupSegmentsIntoParagraphs(inputSegments, options = {}) {
+    const sourceLanguage = normalizeLanguageTag(options.sourceLanguage);
+    const targetLanguage = normalizeLanguageTag(options.targetLanguage);
     const targetWords = Number(options.targetWords) || 46;
     const maxWords = Number(options.maxWords) || 68;
     const maxDuration = Number(options.maxDuration) || 38;
     const hardPause = Number(options.hardPause) || 2.4;
+    const segments = splitOversizedSegments(inputSegments, {
+      maxWords,
+      maxDuration,
+      sourceLanguage,
+      targetLanguage,
+    });
+    if (!segments.length) return [];
     const paragraphs = [];
     let bucket = [];
     let bucketWordCount = 0;
 
-    const countWords = (text) => wordTokens(text).length;
+    const countWords = (text) => wordTokens(text, sourceLanguage).length;
     const endsSentence = (text) => /[.!?…](?:["'’”»\])]+)?$/.test(String(text || '').trim());
-    const joinText = (items, key) => items
-      .map((item) => String(item[key] || '').trim())
-      .filter(Boolean)
-      .join(' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const joinText = (items, key, language) => {
+      const separator = ['zh', 'ja', 'th'].includes(primaryLanguage(language)) ? '' : ' ';
+      return items
+        .map((item) => String(item[key] || '').trim())
+        .filter(Boolean)
+        .join(separator)
+        .replace(/\s+/g, ' ')
+        .trim();
+    };
     const flush = () => {
       if (!bucket.length) return;
       const first = bucket[0];
       const last = bucket[bucket.length - 1];
-      const french = joinText(bucket, 'french');
-      const english = joinText(bucket, 'english');
+      const source = joinText(bucket, 'source', sourceLanguage);
+      const target = joinText(bucket, 'target', targetLanguage);
       const words = bucket.flatMap((segment) => (
         Array.isArray(segment.words) && segment.words.length
           ? segment.words
-          : buildWordCues(segment.french, segment.start, segment.end)
+          : buildWordCues(segment.source, segment.start, segment.end, sourceLanguage)
       ));
-      const englishWords = bucket.flatMap((segment) => (
-        segment.english
-          ? Array.isArray(segment.englishWords) && segment.englishWords.length
-            ? segment.englishWords
-            : buildWordCues(segment.english, segment.start, segment.end)
+      const targetWords = bucket.flatMap((segment) => (
+        segment.target
+          ? Array.isArray(segment.targetWords) && segment.targetWords.length
+            ? segment.targetWords
+            : buildWordCues(segment.target, segment.start, segment.end, targetLanguage)
           : []
       ));
       paragraphs.push({
         start: first.start,
         end: last.end,
-        french,
-        english,
+        source,
+        target,
         words,
-        englishWords,
+        targetWords,
         sourceCueCount: bucket.reduce((sum, segment) => sum + (segment.sourceCueCount || 1), 0),
       });
       bucket = [];
@@ -337,7 +458,7 @@
 
     segments.forEach((segment) => {
       const previous = bucket[bucket.length - 1];
-      const nextWordCount = countWords(segment.french);
+      const nextWordCount = countWords(segment.source);
       const gap = previous ? Math.max(0, segment.start - previous.end) : 0;
       const duration = previous ? previous.end - bucket[0].start : 0;
       if (bucket.length && (
@@ -352,7 +473,7 @@
       if (
         bucketWordCount >= maxWords
         || paragraphDuration >= maxDuration
-        || (bucketWordCount >= targetWords && endsSentence(segment.french))
+        || (bucketWordCount >= targetWords && endsSentence(segment.source))
       ) flush();
     });
     flush();
@@ -360,7 +481,9 @@
     return normalizeSegments(paragraphs);
   }
 
-  function applyParagraphTimingMap(inputSegments, timingMap) {
+  function applyParagraphTimingMap(inputSegments, timingMap, options = {}) {
+    const sourceLanguage = normalizeLanguageTag(options.sourceLanguage || timingMap?.sourceLanguage);
+    const targetLanguage = normalizeLanguageTag(options.targetLanguage || timingMap?.targetLanguage);
     const segments = normalizeSegments(inputSegments);
     const mappedParagraphs = Array.isArray(timingMap?.paragraphs) ? timingMap.paragraphs : [];
     if (!segments.length || !mappedParagraphs.length) return [];
@@ -368,7 +491,7 @@
     const sourceWords = segments.flatMap((segment) => (
       Array.isArray(segment.words) && segment.words.length
         ? segment.words.map((word) => ({ ...word }))
-        : buildWordCues(segment.french, segment.start, segment.end)
+        : buildWordCues(segment.source, segment.start, segment.end, sourceLanguage)
     ));
     const mappedWordCount = mappedParagraphs.reduce((total, paragraph) => (
       total + (Array.isArray(paragraph.words) ? paragraph.words.length : 0)
@@ -391,26 +514,26 @@
       const overlapping = segments.filter((segment) => (
         segment.start < end - 0.001 && segment.end > start + 0.001
       ));
-      const english = overlapping.map((segment) => segment.english || '')
+      const target = overlapping.map((segment) => segment.target || '')
         .filter(Boolean)
         .join(' ')
         .replace(/\s+/g, ' ')
         .trim();
-      const englishWords = overlapping.flatMap((segment) => (
-        segment.english
-          ? Array.isArray(segment.englishWords) && segment.englishWords.length
-            ? segment.englishWords
-            : buildWordCues(segment.english, segment.start, segment.end)
+      const targetWords = overlapping.flatMap((segment) => (
+        segment.target
+          ? Array.isArray(segment.targetWords) && segment.targetWords.length
+            ? segment.targetWords
+            : buildWordCues(segment.target, segment.start, segment.end, targetLanguage)
           : []
       )).filter((word) => word.start < end && word.end > start);
 
       return {
         start,
         end,
-        french: words.map((word) => word.word).join(' '),
-        english,
+        source: joinWordTokens(words.map((word) => word.word), sourceLanguage),
+        target,
         words,
-        englishWords,
+        targetWords,
         sourceCueCount: overlapping.length,
       };
     });
@@ -429,6 +552,142 @@
     return normalizeSegments(paragraphs);
   }
 
+  function canonicalizeTimedCues(inputSegments) {
+    return normalizeSegments(inputSegments).map((segment) => ({
+      start: Math.round(segment.start * 1000) / 1000,
+      end: Math.round(segment.end * 1000) / 1000,
+      source: segment.source.normalize('NFC').replace(/\s+/gu, ' ').trim(),
+    }));
+  }
+
+  async function sha256(value) {
+    const text = String(value || '');
+    const subtle = globalThis.crypto?.subtle;
+    if (subtle) {
+      const digest = await subtle.digest('SHA-256', new TextEncoder().encode(text));
+      return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    }
+    if (typeof require === 'function') {
+      return require('node:crypto').createHash('sha256').update(text).digest('hex');
+    }
+    throw new Error('SHA-256 is unavailable in this environment.');
+  }
+
+  function stripParagraphTiming(paragraph) {
+    return {
+      start: Math.round(paragraph.start * 1000) / 1000,
+      end: Math.round(paragraph.end * 1000) / 1000,
+      words: (paragraph.words || []).map((word) => ([
+        Math.round(word.start * 1000) / 1000,
+        Math.round(word.end * 1000) / 1000,
+      ])),
+    };
+  }
+
+  async function createBaseMap(inputSegments, metadata = {}, options = {}) {
+    const sourceLanguage = normalizeLanguageTag(metadata.sourceLanguage);
+    const cues = canonicalizeTimedCues(inputSegments);
+    const fingerprint = await sha256(JSON.stringify(cues));
+    const precomputed = options.timingMap
+      ? applyParagraphTimingMap(inputSegments, options.timingMap, metadata)
+      : [];
+    const mappingVersion = precomputed.length
+      ? `timing-map-v${Number(options.timingMap.schemaVersion) || 1}`
+      : options.mappingVersion || MAPPING_ALGORITHM_VERSION;
+    const identity = [
+      metadata.provider || 'unknown',
+      metadata.mediaId || '',
+      metadata.trackId || '',
+      sourceLanguage,
+      fingerprint,
+      mappingVersion,
+    ].join('\u0000');
+    const id = await sha256(identity);
+    const paragraphs = precomputed.length ? precomputed : groupSegmentsIntoParagraphs(inputSegments, {
+      ...options,
+      sourceLanguage,
+      targetLanguage: metadata.targetLanguage,
+    });
+    return {
+      schemaVersion: BASE_MAP_SCHEMA_VERSION,
+      mappingVersion,
+      id,
+      fingerprint,
+      provider: metadata.provider || 'unknown',
+      mediaId: metadata.mediaId || '',
+      trackId: metadata.trackId || '',
+      sourceLanguage,
+      cueCount: cues.length,
+      tokenCount: paragraphs.reduce((total, paragraph) => total + paragraph.words.length, 0),
+      paragraphs: paragraphs.map(stripParagraphTiming),
+    };
+  }
+
+  async function createTranslationMap(baseMapId, targetLanguage, translations, options = {}) {
+    const language = normalizeLanguageTag(targetLanguage);
+    const modelVersion = options.modelVersion || TRANSLATION_MODEL_VERSION;
+    const id = await sha256([baseMapId, language, modelVersion].join('\u0000'));
+    return {
+      schemaVersion: TRANSLATION_MAP_SCHEMA_VERSION,
+      modelVersion,
+      id,
+      baseMapId,
+      targetLanguage: language,
+      paragraphs: (translations || []).map((value, index) => ({
+        paragraphId: `${baseMapId}:${index}`,
+        text: decodeCaptionText(String(value?.text || value?.target || value || '')),
+      })),
+    };
+  }
+
+  function applyTranslationMap(inputParagraphs, translationMap, targetLanguage = '') {
+    const paragraphs = normalizeSegments(inputParagraphs);
+    const translations = Array.isArray(translationMap?.paragraphs) ? translationMap.paragraphs : [];
+    return paragraphs.map((paragraph, index) => {
+      const text = decodeCaptionText(String(translations[index]?.text || ''));
+      const targetWords = text
+        ? buildWordCues(text, paragraph.start, paragraph.end, targetLanguage || translationMap?.targetLanguage)
+        : [];
+      return normalizeSegments([{ ...paragraph, target: text, targetWords }])[0];
+    });
+  }
+
+  function normalizeForComparison(value, language = 'und', options = {}) {
+    let text = String(value || '').normalize('NFC').toLocaleLowerCase(normalizeLanguageTag(language));
+    if (options.accentInsensitive) {
+      text = text.normalize('NFD').replace(/\p{M}+/gu, '').normalize('NFC');
+    }
+    return text.replace(/[^\p{L}\p{N}']+/gu, ' ').replace(/\s+/gu, ' ').trim();
+  }
+
+  function scoreDictation(expected, actual, language = 'und', options = {}) {
+    const expectedTokens = wordTokens(normalizeForComparison(expected, language, options), language);
+    const actualTokens = wordTokens(normalizeForComparison(actual, language, options), language);
+    const rows = Array.from({ length: expectedTokens.length + 1 }, () => (
+      Array(actualTokens.length + 1).fill(0)
+    ));
+    for (let left = 0; left <= expectedTokens.length; left += 1) rows[left][0] = left;
+    for (let right = 0; right <= actualTokens.length; right += 1) rows[0][right] = right;
+    for (let left = 1; left <= expectedTokens.length; left += 1) {
+      for (let right = 1; right <= actualTokens.length; right += 1) {
+        const cost = expectedTokens[left - 1] === actualTokens[right - 1] ? 0 : 1;
+        rows[left][right] = Math.min(
+          rows[left - 1][right] + 1,
+          rows[left][right - 1] + 1,
+          rows[left - 1][right - 1] + cost,
+        );
+      }
+    }
+    const distance = rows[expectedTokens.length][actualTokens.length];
+    const denominator = Math.max(1, expectedTokens.length, actualTokens.length);
+    return {
+      accuracy: Math.max(0, Math.round((1 - distance / denominator) * 100)),
+      distance,
+      expectedTokenCount: expectedTokens.length,
+      actualTokenCount: actualTokens.length,
+    };
+  }
+
   function findActiveIndex(segments, time) {
     if (!Array.isArray(segments) || !segments.length || !Number.isFinite(time)) return -1;
     let low = 0;
@@ -444,18 +703,33 @@
   }
 
   return {
+    BASE_MAP_SCHEMA_VERSION,
+    MAPPING_ALGORITHM_VERSION,
+    TRANSLATION_MAP_SCHEMA_VERSION,
+    TRANSLATION_MODEL_VERSION,
     alignTranslationSegments,
+    applyTranslationMap,
     applyParagraphTimingMap,
     buildWordCues,
+    canonicalizeTimedCues,
+    createBaseMap,
+    createTranslationMap,
     extractTimestamp,
     extractVideoId,
     findActiveIndex,
     groupSegmentsIntoParagraphs,
+    joinWordTokens,
+    normalizeForComparison,
+    normalizeLanguageTag,
     normalizeSegments,
     parseCaptionFile,
     parseJson3Captions,
     parseYoutubeTranscriptResponse,
     parseTimestamp,
+    primaryLanguage,
+    scoreDictation,
+    sha256,
+    splitOversizedSegments,
     wordTokens,
   };
 });

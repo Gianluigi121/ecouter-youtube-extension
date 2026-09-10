@@ -32,3 +32,21 @@ test('keeps package and extension versions synchronized', () => {
   const packageJson = JSON.parse(fs.readFileSync(path.join(extensionRoot, 'package.json'), 'utf8'));
   assert.equal(packageJson.version, manifest.version);
 });
+
+test('keeps online access optional and limited to the deployment host family', () => {
+  assert.deepEqual(manifest.optional_host_permissions, ['https://*.workers.dev/*']);
+  assert.equal(manifest.host_permissions, undefined);
+});
+
+test('packages every script injected by the extension action', () => {
+  const background = fs.readFileSync(path.join(extensionRoot, 'background.js'), 'utf8');
+  [
+    'config.js',
+    'core.js',
+    'packages/study-pipeline/index.js',
+    'content.js',
+  ].forEach((file) => {
+    assert.ok(background.includes(`'${file}'`), `${file} must be injected`);
+    assert.ok(fs.existsSync(path.join(extensionRoot, file)), `${file} must exist`);
+  });
+});

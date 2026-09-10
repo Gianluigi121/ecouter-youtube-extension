@@ -20,11 +20,13 @@
 }
 
 button,
+select,
 textarea {
   font: inherit;
 }
 
 button:focus-visible,
+select:focus-visible,
 textarea:focus-visible {
   outline: 3px solid color-mix(in srgb, var(--blue) 30%, transparent);
   outline-offset: 2px;
@@ -78,6 +80,44 @@ textarea:focus-visible {
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+
+.language-controls {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.language-controls label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.language-controls select {
+  max-width: 132px;
+  height: 34px;
+  padding: 0 26px 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--white);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.language-controls b {
+  color: var(--blue);
+  font-size: 13px;
 }
 
 .topbar-actions,
@@ -335,6 +375,7 @@ button {
 }
 
 .row-time {
+  grid-column: 1;
   align-self: start;
   margin: 27px 0 0;
   padding: 0;
@@ -364,14 +405,87 @@ button {
 }
 
 .french-cell {
+  grid-column: 2;
   color: var(--navy);
   font: 550 clamp(18px, 1.55vw, 22px)/1.58 Georgia, "Times New Roman", serif;
 }
 
 .english-cell {
+  grid-column: 3;
   border-left: 1px solid rgba(211, 223, 238, 0.75);
   color: #63738a;
   font: 400 clamp(14px, 1.15vw, 17px)/1.66 Georgia, "Times New Roman", serif;
+}
+
+.dictation-cell {
+  display: none;
+  grid-column: 2;
+  min-width: 0;
+  padding: 4px 26px 8px;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dictation-mode .source-cell {
+  display: none;
+}
+
+.dictation-mode .dictation-cell {
+  display: flex;
+}
+
+.dictation-mode .transcript-row.show-answer .source-cell {
+  display: block;
+}
+
+.dictation-mode .transcript-row.show-answer .dictation-cell {
+  display: none;
+}
+
+.dictation-cell textarea {
+  width: 100%;
+  min-height: 82px;
+  resize: vertical;
+  padding: 12px 13px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--navy);
+  font: 500 15px/1.5 Georgia, "Times New Roman", serif;
+}
+
+.dictation-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dictation-actions button {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: white;
+  font-size: 10px;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.dictation-result {
+  font-size: 11px;
+  font-weight: 850;
+}
+
+.dictation-result[data-tone="great"] {
+  color: #23734b;
+}
+
+.dictation-result[data-tone="close"] {
+  color: #9b6417;
+}
+
+.dictation-result[data-tone="retry"] {
+  color: #a63b35;
 }
 
 .word {
@@ -552,6 +666,11 @@ button {
     flex-direction: column;
   }
 
+  .language-controls {
+    width: 100%;
+    margin-left: 0;
+  }
+
   .topbar-actions {
     width: 100%;
     flex-wrap: wrap;
@@ -617,7 +736,8 @@ button {
   }
 
   .french-cell,
-  .english-cell {
+  .english-cell,
+  .dictation-cell {
     min-height: 0;
     padding: 18px 15px 21px;
   }
@@ -632,6 +752,10 @@ button {
     border-left: 0;
     color: #65758b;
     font-size: 15px;
+  }
+
+  .dictation-cell {
+    grid-column: 2;
   }
 
   .hide-english .english-cell {
