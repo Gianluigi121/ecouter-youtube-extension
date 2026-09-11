@@ -1,0 +1,149 @@
+{
+  "fixtureVersion": 1,
+  "derivedFrom": {
+    "libraryId": "9f844590-d968-11e6-9f98-000c29ffef9b",
+    "segmentId": "9f844590-d968-11e6-9f98-000c29ffef9b-p2",
+    "title": "Unité 1 Dictée 1",
+    "wordAlignment": "local faster-whisper anchors with forced text matching",
+    "alignmentAlgorithm": "global monotonic dynamic program v2",
+    "englishMapping": "monotonic Marian cross-attention to French source words"
+  },
+  "sourceLanguage": "fr",
+  "targetLanguage": "en",
+  "identity": {
+    "provider": "local-authorized-dictation",
+    "videoId": "9f844590-d968-11e6-9f98-000c29ffef9b",
+    "audioTrackId": "original:fr",
+    "audioFingerprint": "fixture:9f844590-p2"
+  },
+  "segment": {
+    "start": 5.11,
+    "end": 9.37,
+    "french": "Écrivez en lettres les expressions avec les chiffres que vous entendez.",
+    "english": "Write expressions in letters with the numbers you hear.",
+    "words": [
+      {
+        "word": "Écrivez",
+        "start": 5.11,
+        "end": 5.704,
+        "timingSource": "audio-asr-exact"
+      },
+      {
+        "word": "en",
+        "start": 5.71,
+        "end": 5.99,
+        "timingSource": "audio-asr-exact"
+      },
+      {
+        "word": "lettres",
+        "start": 6.15,
+        "end": 6.284,
+        "timingSource": "audio-asr-forced"
+      },
+      {
+        "word": "les",
+        "start": 6.29,
+        "end": 6.624,
+        "timingSource": "audio-asr-exact"
+      },
+      {
+        "word": "expressions",
+        "start": 6.63,
+        "end": 7.184,
+        "timingSource": "audio-asr-exact"
+      },
+      {
+        "word": "avec",
+        "start": 7.19,
+        "end": 7.904,
+        "timingSource": "audio-asr-exact"
+      },
+      {
+        "word": "les",
+        "start": 7.91,
+        "end": 8.104,
+        "timingSource": "audio-asr-exact"
+      },
+      {
+        "word": "chiffres",
+        "start": 8.11,
+        "end": 8.484,
+        "timingSource": "audio-asr-exact"
+      },
+      {
+        "word": "que",
+        "start": 8.49,
+        "end": 8.664,
+        "timingSource": "audio-asr-exact"
+      },
+      {
+        "word": "vous",
+        "start": 8.67,
+        "end": 8.824,
+        "timingSource": "audio-asr-exact"
+      },
+      {
+        "word": "entendez.",
+        "start": 8.83,
+        "end": 9.364,
+        "timingSource": "audio-asr-exact"
+      }
+    ],
+    "englishPhrases": [
+      {
+        "phrase": "Write",
+        "targetWordIndex": 0,
+        "sourceWordStart": 0,
+        "sourceWordEnd": 1
+      },
+      {
+        "phrase": "expressions",
+        "targetWordIndex": 1,
+        "sourceWordStart": 1,
+        "sourceWordEnd": 2
+      },
+      {
+        "phrase": "in",
+        "targetWordIndex": 2,
+        "sourceWordStart": 1,
+        "sourceWordEnd": 2
+      },
+      {
+        "phrase": "letters",
+        "targetWordIndex": 3,
+        "sourceWordStart": 2,
+        "sourceWordEnd": 3
+      },
+      {
+        "phrase": "with",
+        "targetWordIndex": 4,
+        "sourceWordStart": 5,
+        "sourceWordEnd": 6
+      },
+      {
+        "phrase": "the",
+        "targetWordIndex": 5,
+        "sourceWordStart": 6,
+        "sourceWordEnd": 7
+      },
+      {
+        "phrase": "numbers",
+        "targetWordIndex": 6,
+        "sourceWordStart": 7,
+        "sourceWordEnd": 8
+      },
+      {
+        "phrase": "you",
+        "targetWordIndex": 7,
+        "sourceWordStart": 9,
+        "sourceWordEnd": 10
+      },
+      {
+        "phrase": "hear.",
+        "targetWordIndex": 8,
+        "sourceWordStart": 10,
+        "sourceWordEnd": 11
+      }
+    ]
+  }
+}

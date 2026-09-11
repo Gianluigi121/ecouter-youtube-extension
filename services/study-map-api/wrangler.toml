@@ -2,8 +2,31 @@ name = "ecouter-study-map-api"
 main = "src/index.js"
 compatibility_date = "2026-09-01"
 
+[triggers]
+crons = ["*/15 * * * *"]
+
 [vars]
 TRANSLATION_PROVIDER = "deepl"
+TRANSLATION_MODEL_VERSION = "provider-v1"
+# Comma-separated exact entries such as "youtube:PUBLIC_VIDEO_ID".
+# Empty by default: no media is eligible for shared cache persistence or reads.
+PUBLIC_MEDIA_ALLOWLIST = ""
+# Provider-backed routes fail closed until short-lived HS256 grants, a Worker
+# Rate Limiting binding, and a positive daily per-subject quota are configured.
+AUTH_REQUIRED = "true"
+AUTH_TOKEN_AUDIENCE = "ecouter-study-map-api"
+AUTH_MAX_TOKEN_TTL_SECONDS = "900"
+REQUIRE_PROVIDER_RATE_LIMITER = "true"
+PROVIDER_DAILY_REQUEST_LIMIT = "0"
+DEEPGRAM_API_URL = "https://api.deepgram.com/v1/listen"
+DEEPGRAM_MODEL = "nova-3"
+QWEN_ALIGNER_MODEL = "qwen3-forced-aligner-0.6b"
+ACOUSTIC_TRANSLATION_MODEL = "acoustic-translation-v1"
+CROSS_LINGUAL_ALIGNER_MODEL = "cross-lingual-aligner-v1"
+ACOUSTIC_PIPELINE_VERSION = "acoustic-v1"
+# Each downstream acoustic provider call is aborted below the 15-second window
+# lease so a reclaimed window cannot race an unbounded first attempt.
+ACOUSTIC_PROVIDER_TIMEOUT_MS = "3500"
 
 [[d1_databases]]
 binding = "DB"

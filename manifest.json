@@ -1,16 +1,36 @@
 {
   "manifest_version": 3,
   "name": "Écouter — YouTube Study Mode",
-  "version": "0.4.0",
-  "description": "Turn captioned YouTube videos into synchronized multilingual reading and dictation workspaces.",
+  "version": "0.7.0",
+  "description": "Turn spoken YouTube videos into audio-verified multilingual reading workspaces.",
   "minimum_chrome_version": "138",
-  "permissions": ["activeTab", "scripting", "storage"],
-  "optional_host_permissions": ["https://*.workers.dev/*"],
+  "permissions": ["activeTab", "offscreen", "scripting", "storage", "tabCapture"],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
   "background": {
     "service_worker": "background.js"
   },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/icon-inactive-16.png",
+    "32": "icons/icon-inactive-32.png",
+    "48": "icons/icon-inactive-48.png",
+    "128": "icons/icon-inactive-128.png"
+  },
   "action": {
-    "default_title": "Open Écouter study mode"
+    "default_title": "Open Écouter study mode",
+    "default_icon": {
+      "16": "icons/icon-inactive-16.png",
+      "32": "icons/icon-inactive-32.png",
+      "48": "icons/icon-inactive-48.png",
+      "128": "icons/icon-inactive-128.png"
+    }
   },
   "web_accessible_resources": [
     {

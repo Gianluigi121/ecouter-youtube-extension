@@ -1,9 +1,9 @@
 {
   "name": "ecouter-youtube-extension",
-  "version": "0.4.0",
+  "version": "0.7.0",
   "private": true,
   "scripts": {
-    "test": "node --test tests/*.test.js",
-    "check": "node --check background.js && node --check config.js && node --check core.js && node --check packages/study-pipeline/index.js && node --check content.js && node --check services/study-map-api/src/index.js && node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js && npm --prefix services/study-map-api test",
+    "check": "node --check background.js && node --check config.js && node --check core.js && node --check content.js && node --check packages/study-pipeline/index.js && node --check packages/acoustic-core/index.js && node --check packages/acoustic-client/index.js && node --check offscreen/audio-clock.js && node --check offscreen/audio-clock-observer.js && node --check offscreen/offscreen.js && node --check offscreen/pcm-worklet.js && node --check services/study-map-api/src/index.js && node --check services/study-map-api/src/acoustic-map-store.js && node --check services/study-map-api/src/acoustic-protocol.js && node --check services/study-map-api/src/acoustic-providers.js && node --check services/study-map-api/src/acoustic-repository.js && node --check services/study-map-api/src/acoustic-routes.js && npm test"
   }
 }

@@ -12,6 +12,8 @@
   if (!core) throw new Error('Écouter transcript utilities were not loaded.');
   const pipelineModule = globalThis.EcouterStudyPipeline;
   if (!pipelineModule) throw new Error('Écouter study pipeline was not loaded.');
+  const acousticCore = globalThis.EcouterAcousticCore || null;
+  const acousticClient = globalThis.EcouterAcousticClient || null;
   const config = globalThis.EcouterConfig || {};
 
   const LANGUAGE_OPTIONS = [
@@ -32,13 +34,24 @@
     loopParagraph: false,
   };
 
-  const SETTINGS_SCHEMA_VERSION = 4;
+  const SETTINGS_SCHEMA_VERSION = 5;
   const CAPTION_DATA_REQUEST = 'ecouter:get-caption-data';
+  const EXTENSION_STATE_REQUEST = 'ecouter:set-action-state';
   const STUDY_API_REQUEST = 'ecouter:study-api';
   const STUDY_API_PERMISSION_REQUEST = 'ecouter:request-study-api-permission';
+  const AUDIO_CAPTURE_STATE = 'ecouter:audio-capture-state';
+  const AUDIO_CAPTURE_STATUS_REQUEST = 'ecouter:audio-capture-status-request';
+  const AUDIO_CLOCK_STATE = 'ecouter:audio-clock-state';
+  const AUDIO_LOCAL_TRANSCRIPT = 'ecouter:audio-local-transcript';
+  const AUDIO_LOCAL_TRANSCRIPTION_STATE = 'ecouter:audio-local-transcription-state';
+  const AUDIO_MAP_PATCH = 'ecouter:audio-map-patch';
+  const AUDIO_TRANSPORT_STATE = 'ecouter:audio-transport-state';
+  const AUDIO_LANGUAGE_CONTEXT = 'ecouter:audio-language-context';
   const TRANSLATION_MAP_CACHE_KEY = 'ecouterTranslationMapsV1';
   const DICTATION_PROGRESS_KEY = 'ecouterDictationProgressV1';
+  const LEGACY_TIMING_OFFSETS_KEY = 'ecouterTimingOffsetsV2';
   const TRANSLATION_CACHE_LIMIT = 64;
+  const CONTENT_PLAYBACK_WAIT_MS = 30000;
   const CHANNEL_TIMING_MAP_PATH = 'channel-maps/leo.json';
   let channelTimingMapPromise = null;
 
@@ -147,8 +160,8 @@
       this.segments = [];
       this.rows = [];
       this.activeIndex = -1;
-      this.activeFrenchIndex = -1;
-      this.activeEnglishIndex = -1;
+      this.activeFrenchIndex = [];
+      this.activeEnglishIndex = [];
       this.loopIndex = -1;
       this.browsingTranscript = false;
       this.currentVideoId = '';
@@ -167,17 +180,39 @@
       this.miniClose = null;
       this.pageStyle = null;
       this.translator = null;
+      this.translatorPair = '';
       this.translationRun = 0;
+      this.navigationRun = 0;
       this.captionMetadata = null;
       this.paragraphSource = '';
       this.currentStudy = null;
       this.sourceLanguage = 'und';
       this.targetLanguage = 'en';
       this.sourceTrack = null;
+      this.timingOffset = 0;
+      this.verificationState = 'estimated';
+      this.audioSession = null;
+      this.audioTranslationTimer = 0;
+      this.lastAcousticSignature = '';
+      this.acousticRenderRun = 0;
+      this.lastAudioLanguageContextSignature = '';
+      this.audioTrackContext = null;
+      this.captionLanguageMismatch = false;
+      this.audioTrackPollPending = false;
+      this.nextAudioTrackPollAt = 0;
+      // The optional-service origin permission is granted only from the
+      // disclosure-rich Options page. A fresh activation snapshots that
+      // choice for this capture; a configured URL alone is never consent.
+      this.onlineServiceAuthorized = false;
+      this.staleTranscriptSignatures = new Set();
+      this.acousticReducer = acousticCore && acousticClient?.AcousticTranscriptReducer
+        ? new acousticClient.AcousticTranscriptReducer({ acousticCore })
+        : null;
       this.pipeline = new pipelineModule.StudyPipeline({
         localRepository: createLocalTranslationRepository(),
         remoteRepository: createRemoteTranslationRepository(),
       });
+      chrome.runtime.onMessage.addListener((message) => this.handleAudioMessage(message));
     }
 
     async toggle() {
@@ -189,15 +224,25 @@
       if (this.active) return;
       this.active = true;
       this.abort = new AbortController();
-      this.currentVideoId = core.extractVideoId(location.href);
+      const previousVideoId = this.currentVideoId;
+      const nextVideoId = core.extractVideoId(location.href);
+      if (nextVideoId === previousVideoId) this.staleTranscriptSignatures.clear();
+      this.currentVideoId = nextVideoId;
 
       if (!this.currentVideoId) {
         this.active = false;
+        this.notifyExtensionState(false);
         return;
       }
 
       await this.loadSettings();
+      await this.loadTimingOffset();
       if (!this.active) return;
+      this.sourceLanguage = this.settings.sourceLanguage === 'auto'
+        ? 'und'
+        : core.normalizeLanguageTag(this.settings.sourceLanguage);
+      this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
+      this.releaseTranslator();
 
       this.installPageStyles();
       await this.mountInterface();
@@ -209,14 +254,30 @@
       this.observePlayer();
       this.bindPageEvents();
       this.updateVideoHeading();
+      this.notifyExtensionState(true);
+      void this.requestAudioCaptureState();
       void this.loadTranscriptFromPage({ preferCache: true });
       this.maintenanceTimer = window.setInterval(() => this.maintain(), 1000);
     }
 
     deactivate() {
-      if (!this.active) return;
+      if (!this.active) {
+        this.notifyExtensionState(false);
+        return;
+      }
       this.active = false;
+      this.notifyExtensionState(false);
+      const visibleSignature = this.transcriptSignature(this.extractTranscriptFromPage());
+      const renderedSignature = this.transcriptSignature(this.segments);
+      this.staleTranscriptSignatures = new Set([
+        ...this.staleTranscriptSignatures,
+        visibleSignature,
+        renderedSignature,
+      ].filter(Boolean));
+      window.clearTimeout(this.audioTranslationTimer);
+      this.audioTranslationTimer = 0;
       this.translationRun += 1;
+      this.navigationRun += 1;
       this.abort?.abort();
       this.abort = null;
       this.disconnectVideo();
@@ -236,18 +297,360 @@
       this.rows = [];
       this.segments = [];
       this.activeIndex = -1;
+      this.activeFrenchIndex = [];
+      this.activeEnglishIndex = [];
       this.loopIndex = -1;
       this.browsingTranscript = false;
-      try {
-        this.translator?.destroy?.();
-      } catch {
-        // The on-device translator may already have been released by Chrome.
-      }
-      this.translator = null;
+      this.releaseTranslator();
       this.captionMetadata = null;
       this.paragraphSource = '';
       this.currentStudy = null;
       this.sourceTrack = null;
+      this.audioSession = null;
+      this.lastAcousticSignature = '';
+      this.acousticRenderRun += 1;
+      this.lastAudioLanguageContextSignature = '';
+      this.audioTrackContext = null;
+      this.audioTrackPollPending = false;
+      this.nextAudioTrackPollAt = 0;
+      this.onlineServiceAuthorized = false;
+      this.acousticReducer?.reset();
+    }
+
+    notifyExtensionState(active) {
+      const message = chrome.runtime.sendMessage({
+        type: EXTENSION_STATE_REQUEST,
+        active: Boolean(active),
+        videoId: this.currentVideoId,
+      });
+      message?.catch?.(() => undefined);
+    }
+
+    releaseTranslator() {
+      try {
+        this.translator?.destroy?.();
+      } catch {
+        // Chrome may already have reclaimed the previous language-pair model.
+      }
+      this.translator = null;
+      this.translatorPair = '';
+    }
+
+    currentTranslatorPair() {
+      return `${core.normalizeLanguageTag(this.sourceLanguage)}>${core.normalizeLanguageTag(this.targetLanguage)}`;
+    }
+
+    canUseOnlineService() {
+      return Boolean(config.studyMapApiBaseUrl && this.onlineServiceAuthorized);
+    }
+
+    async requestAudioCaptureState() {
+      if (!this.active || !config.audioVerificationEnabled || !this.acousticReducer) return;
+      try {
+        const response = await chrome.runtime.sendMessage({ type: AUDIO_CAPTURE_STATUS_REQUEST });
+        const state = response?.state || response?.data || response;
+        if (state?.type === AUDIO_CAPTURE_STATE) this.handleAudioCaptureState(state);
+      } catch (error) {
+        console.debug('Écouter audio verification is not available in this Chrome session.', error);
+        if (this.segments.length) this.setVerificationState('unavailable');
+      }
+    }
+
+    handleAudioMessage(message) {
+      if (!this.active || !message || typeof message !== 'object') return false;
+      if (message.type === AUDIO_CAPTURE_STATE) {
+        this.handleAudioCaptureState(message);
+        return false;
+      }
+      if (!this.audioSession || message.sessionId !== this.audioSession.sessionId
+        || message.videoId !== this.currentVideoId
+        || (message.audioTrackId && message.audioTrackId !== this.audioSession.audioTrackId)) return false;
+      if (message.type === AUDIO_CLOCK_STATE) {
+        this.acousticReducer?.setEpoch(message.epochId ?? message.state?.currentEpochId);
+        return false;
+      }
+      if (message.type === AUDIO_LOCAL_TRANSCRIPT || message.type === AUDIO_MAP_PATCH) {
+        void this.applyAcousticEvidence(message.patch
+          ? { ...message, ...message.patch }
+          : message.mapPatch
+            ? { ...message, ...message.mapPatch }
+            : message);
+        return false;
+      }
+      if (message.type === AUDIO_LOCAL_TRANSCRIPTION_STATE
+        || message.type === 'ecouter:audio-local-transcript-state') {
+        if (['unavailable', 'error'].includes(message.state)
+          && !config.studyMapApiBaseUrl && this.segments.length) {
+          this.setVerificationState('unavailable', 'Audio transcription is unavailable, so caption timing remains active.');
+        }
+        return false;
+      }
+      if (message.type === AUDIO_TRANSPORT_STATE && ['error', 'degraded'].includes(message.state)
+        && !config.localAudioTranscriptionEnabled && this.segments.length) {
+        this.setVerificationState('unavailable', message.error
+          || 'The audio-verification service is unavailable; caption timing remains active.');
+      }
+      return false;
+    }
+
+    handleAudioCaptureState(message) {
+      if (!this.active) return;
+      if (!message.active) {
+        this.onlineServiceAuthorized = false;
+        const pageVideoId = core.extractVideoId(location.href);
+        if (message.reason === 'navigation' && pageVideoId
+          && message.videoId && pageVideoId !== message.videoId) {
+          // A new video is a new consent/session boundary. Closing the old UI
+          // also prevents the next toolbar click from toggling a stale active
+          // controller off immediately after capture starts.
+          this.deactivate();
+          return;
+        }
+        if (!message.sessionId || message.sessionId === this.audioSession?.sessionId) {
+          this.audioSession = null;
+          this.acousticReducer?.reset();
+          this.setVerificationState(
+            this.segments.length ? 'unavailable' : 'estimated',
+            this.segments.length
+              ? 'Audio verification stopped; the visible transcript still follows its caption anchors.'
+              : 'Activate Écouter again to listen for a transcript.',
+          );
+        }
+        return;
+      }
+      if (!message.sessionId || message.videoId !== this.currentVideoId) return;
+      this.onlineServiceAuthorized = Boolean(message.cloudUploadEnabled && config.studyMapApiBaseUrl);
+      const next = {
+        sessionId: String(message.sessionId),
+        videoId: String(message.videoId),
+        audioTrackId: String(message.audioTrackId || 'youtube:active'),
+        epochId: Number(message.epochId) || 0,
+      };
+      if (next.sessionId !== this.audioSession?.sessionId) {
+        this.audioSession = next;
+        this.lastAudioLanguageContextSignature = '';
+        this.acousticReducer?.startSession(next);
+        this.syncAcousticCaptionBaseline();
+      } else {
+        this.audioSession = next;
+        this.acousticReducer?.setEpoch(next.epochId);
+      }
+      this.setVerificationState('listening', 'Écouter is checking the playing audio against the transcript.');
+      void this.sendAudioLanguageContext();
+      if (this.onlineServiceAuthorized && this.segments.some((segment) => !segment.target)) {
+        void this.fillMissingTranslation();
+      }
+    }
+
+    selectedAudioTrackContext() {
+      const selected = this.captionMetadata?.selectedAudioTrack || {};
+      const stableId = String(
+        selected.id || selected.trackId || selected.audioTrackId || this.audioTrackContext?.id || '',
+      ).trim();
+      const kind = selected.kind
+        || (selected.isOriginal === true ? 'original' : '')
+        || (selected.isDub === true ? 'dub' : '')
+        || this.audioTrackContext?.kind
+        || '';
+      const language = core.normalizeLanguageTag(
+        selected.languageCode
+          || selected.language
+          || this.audioTrackContext?.language
+          || this.captionMetadata?.defaultAudioLanguage
+          || this.sourceLanguage
+          || 'und',
+      );
+      return {
+        stableId,
+        kind: ['original', 'dub'].includes(kind) ? kind : '',
+        language,
+      };
+    }
+
+    async sendAudioLanguageContext() {
+      if (!this.active || !this.audioSession) return;
+      const session = { ...this.audioSession };
+      const track = this.selectedAudioTrackContext();
+      const sourceLanguageHint = core.normalizeLanguageTag(this.sourceLanguage || 'und');
+      const targetLanguage = core.normalizeLanguageTag(this.targetLanguage || 'en');
+      this.acousticReducer?.setTargetLanguage(targetLanguage);
+      const signature = JSON.stringify([
+        session.sessionId,
+        session.epochId,
+        sourceLanguageHint,
+        targetLanguage,
+        track.stableId,
+        track.kind,
+        track.language,
+      ]);
+      if (signature === this.lastAudioLanguageContextSignature) return;
+      this.lastAudioLanguageContextSignature = signature;
+      try {
+        const response = await chrome.runtime.sendMessage({
+          type: AUDIO_LANGUAGE_CONTEXT,
+          sessionId: session.sessionId,
+          videoId: session.videoId,
+          audioTrackId: session.audioTrackId,
+          epochId: session.epochId,
+          sourceLanguageHint,
+          targetLanguage,
+          selectedAudioTrackId: track.stableId,
+          audioTrackKind: track.kind,
+          audioTrackLanguage: track.language,
+        });
+        if (!response?.ok && !response?.stale) {
+          this.lastAudioLanguageContextSignature = '';
+          console.debug('Écouter could not update the audio language context.', response?.error);
+        }
+      } catch (error) {
+        this.lastAudioLanguageContextSignature = '';
+        console.debug('Écouter could not update the audio language context.', error);
+      }
+    }
+
+    syncAcousticCaptionBaseline() {
+      if (!this.acousticReducer || !this.audioSession || !this.segments.length) return;
+      this.acousticReducer.setTargetLanguage(this.targetLanguage);
+      this.acousticReducer.setCaptions(this.segments, this.sourceLanguage);
+      void this.sendAudioLanguageContext();
+    }
+
+    acousticRenderSignature(segments) {
+      return (segments || []).map((segment) => [
+        segment.id,
+        segment.source,
+        segment.target,
+        segment.bilingualRevision,
+        Number(segment.start).toFixed(3),
+        Number(segment.end).toFixed(3),
+        (segment.words || []).map((word) => `${Number(word.start).toFixed(3)}:${Number(word.end).toFixed(3)}`).join(','),
+        (segment.targetWords || []).map((word) => [
+          word.id,
+          word.word || word.text,
+          Number(word.start).toFixed(3),
+          Number(word.end).toFixed(3),
+        ].join(':')).join(','),
+      ].join('|')).join('\n');
+    }
+
+    async applyAcousticEvidence(message) {
+      if (!this.acousticReducer || !this.audioSession || !this.active) return;
+      this.acousticReducer.setTargetLanguage(this.targetLanguage);
+      this.acousticReducer.updateCaptionTranslations(this.segments);
+      const videoId = this.currentVideoId;
+      const input = {
+        ...message,
+        sessionId: message.sessionId || message.context?.clientSessionId || this.audioSession.sessionId,
+        videoId: message.videoId || message.context?.videoId || this.audioSession.videoId,
+        audioTrackId: message.audioTrackId || message.context?.audioTrackId || this.audioSession.audioTrackId,
+        epochId: message.epochId ?? message.context?.epochId ?? this.audioSession.epochId,
+      };
+      if ((!input.sourceLanguage || input.sourceLanguage === 'und') && (input.text || input.transcript)) {
+        const inferredLanguage = core.inferLanguageFromText(input.text || input.transcript);
+        input.sourceLanguage = inferredLanguage || 'und';
+        if (inferredLanguage && !Number(input.languageConfidence)) input.languageConfidence = 0.72;
+      }
+      const result = this.acousticReducer.ingest(input);
+      if (!result.accepted || !this.isVideoCurrent(videoId)) return;
+      const snapshot = result.snapshot;
+      if (snapshot.sourceLanguage && snapshot.sourceLanguage !== 'und') {
+        const detectedSourceLanguage = core.normalizeLanguageTag(snapshot.sourceLanguage);
+        const sourceLanguageChanged = detectedSourceLanguage !== this.sourceLanguage;
+        if (sourceLanguageChanged) {
+          // A translator is tied to the exact source/target pair it was
+          // created for. Wrong-language captions must not leave an old model
+          // translating the replacement audio transcript.
+          this.translationRun += 1;
+          this.releaseTranslator();
+          this.lastAudioLanguageContextSignature = '';
+        }
+        this.sourceLanguage = detectedSourceLanguage;
+        this.acousticReducer.sourceLanguage = this.sourceLanguage;
+        this.updateLanguageInterface();
+        if (sourceLanguageChanged) void this.sendAudioLanguageContext();
+      }
+      this.setVerificationState(
+        snapshot.status,
+        snapshot.status === 'verified'
+          ? `${snapshot.verifiedWordCount} word intervals were validated by audio forced alignment.`
+          : snapshot.captionRejected
+            ? 'The available caption language did not match the speech, so the audio transcript is now authoritative.'
+            : `${snapshot.audioWordCount} audio-derived words are being reconciled; unverified caption timing remains visible.`,
+      );
+      if (!result.wordCount && !result.bilingualChanged) return;
+      if (snapshot.captionBaselineActive && result.wordCount
+        && !result.reconciliation?.matched && !result.bilingualChanged) return;
+
+      const nextSegments = this.acousticReducer.renderableSegments().map((segment) => {
+        const words = Array.isArray(segment.words) ? segment.words : [];
+        const start = words[0]?.start ?? segment.start;
+        const end = words.at(-1)?.end ?? segment.end;
+        const targetWords = Array.isArray(segment.targetWords) && segment.targetWords.length
+          ? segment.targetWords
+          : segment.target
+            ? core.buildAnchoredWordCues(segment.target, words, start, end, this.targetLanguage)
+            : [];
+        return {
+          ...segment,
+          start,
+          end,
+          targetWords,
+          englishWords: targetWords,
+          targetTimingAuthority: segment.bilingualRevision && segment.bilingualCoverage >= 1
+            ? 'semantic-alignment'
+            : segment.target
+              ? 'estimated-token-warp'
+              : '',
+        };
+      });
+      if (!nextSegments.length || !this.isVideoCurrent(videoId)) return;
+      const signature = this.acousticRenderSignature(nextSegments);
+      if (signature === this.lastAcousticSignature) return;
+      this.lastAcousticSignature = signature;
+      const renderRun = ++this.acousticRenderRun;
+      this.paragraphSource = snapshot.captionBaselineActive
+        ? 'audio-reconciled-captions'
+        : 'audio-transcription';
+      const normalizedSegments = core.normalizeSegments(nextSegments, this.video?.duration);
+      let preparedStudy = null;
+      try {
+        preparedStudy = await this.pipeline.prepare({
+          provider: 'youtube',
+          mediaId: videoId,
+          trackId: this.audioSession.audioTrackId,
+          title: this.captionMetadata?.title || this.refs.title?.textContent || '',
+          sourceLanguage: this.sourceLanguage,
+          targetLanguage: this.targetLanguage,
+          cues: normalizedSegments,
+          allowRemote: false,
+          translationSource: normalizedSegments.every((segment) => segment.target)
+            ? 'acoustic-bilingual-map'
+            : '',
+        });
+      } catch (error) {
+        console.debug('Écouter could not fingerprint the current audio-derived paragraphs.', error);
+      }
+      if (!this.isVideoCurrent(videoId) || renderRun !== this.acousticRenderRun) return;
+      this.currentStudy = preparedStudy;
+      this.segments = preparedStudy?.paragraphs || normalizedSegments;
+      this.renderRows();
+      this.setStatus(
+        snapshot.captionBaselineActive
+          ? `${result.reconciliation.matched} caption words in the latest window matched to the playing audio.`
+          : snapshot.captionRejected
+            ? `Ignored the mismatched YouTube caption track; ${this.segments.length} audio-derived ${languageLabel(this.sourceLanguage)} paragraph${this.segments.length === 1 ? '' : 's'} ready.`
+            : `${this.segments.length} audio-derived ${languageLabel(this.sourceLanguage)} paragraph${this.segments.length === 1 ? '' : 's'} ready.`,
+        snapshot.status === 'verified' ? 'ready' : 'working',
+      );
+      if (!this.segments.every((segment) => segment.target)) this.scheduleAcousticTranslation();
+    }
+
+    scheduleAcousticTranslation() {
+      window.clearTimeout(this.audioTranslationTimer);
+      this.audioTranslationTimer = window.setTimeout(() => {
+        this.audioTranslationTimer = 0;
+        if (this.active && this.segments.length) void this.fillMissingTranslation();
+      }, 900);
     }
 
     async loadSettings() {
@@ -255,6 +658,8 @@
         const stored = await chrome.storage.local.get(['ecouterSettings', 'ecouterSettingsSchema']);
         this.settings = { ...DEFAULT_SETTINGS, ...(stored.ecouterSettings || {}) };
         if (stored.ecouterSettingsSchema !== SETTINGS_SCHEMA_VERSION) {
+          this.settings.showEnglish = true;
+          this.settings.followAudio = true;
           this.settings.miniPlayer = false;
           this.settings.focusMode = false;
           this.settings.onlineMaps = false;
@@ -275,6 +680,61 @@
         ecouterSettings: this.settings,
         ecouterSettingsSchema: SETTINGS_SCHEMA_VERSION,
       });
+    }
+
+    async loadTimingOffset() {
+      // Manual global offsets belonged to the removed debug controls and can
+      // corrupt piecewise/audio-verified timing invisibly after an upgrade.
+      // Always ignore and best-effort delete that legacy cache.
+      this.timingOffset = 0;
+      try {
+        await chrome.storage.local.remove?.(LEGACY_TIMING_OFFSETS_KEY);
+      } catch {
+        // Storage cleanup is optional; the value is never read or applied.
+      }
+    }
+
+    isVideoCurrent(videoId) {
+      return core.isCurrentMediaLoad({
+        active: this.active,
+        requestedVideoId: videoId,
+        currentVideoId: this.currentVideoId,
+        locationUrl: location.href,
+      });
+    }
+
+    isLoadCurrent(videoId, run) {
+      return core.isCurrentMediaLoad({
+        active: this.active,
+        requestedVideoId: videoId,
+        currentVideoId: this.currentVideoId,
+        locationUrl: location.href,
+        requestedRun: run,
+        currentRun: this.translationRun,
+      });
+    }
+
+    transcriptSignature(segments) {
+      return (segments || [])
+        .map((segment) => String(segment.source || segment.french || segment.text || '').trim())
+        .filter(Boolean)
+        .join(' ')
+        .normalize('NFC')
+        .replace(/\s+/gu, ' ')
+        .trim();
+    }
+
+    async readFreshTranscriptFromPage(videoId, run, attempts = 4) {
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        if (!this.isLoadCurrent(videoId, run)) return [];
+        const segments = this.extractTranscriptFromPage();
+        const signature = this.transcriptSignature(segments);
+        if (segments.length && !this.staleTranscriptSignatures.has(signature)) {
+          return segments;
+        }
+        if (attempt + 1 < attempts) await delay(400);
+      }
+      return [];
     }
 
     async findMountPoint() {
@@ -322,34 +782,11 @@
             <b aria-hidden="true">→</b>
             <label><span>To</span><select data-target-language aria-label="Translation language"></select></label>
           </div>
-          <div class="topbar-actions">
-            <button type="button" class="quiet-button" data-action="refresh">Refresh transcript</button>
-            <button type="button" class="quiet-button" data-action="import">Paste SRT/VTT</button>
-            <button type="button" class="quiet-button" data-action="capture-english" title="Capture the target-language track selected in YouTube">Capture target</button>
-            <button type="button" class="translate-button" data-action="translate">Translate to English</button>
-            <button type="button" class="icon-button" data-action="close" aria-label="Close Écouter study mode">×</button>
-          </div>
+          <span class="screen-reader-status" data-status role="status" aria-live="polite">Looking for the transcript…</span>
         </header>
 
-        <section class="study-heading">
-          <div>
-            <span class="eyebrow">INTERACTIVE TRANSCRIPT</span>
-            <h2 data-video-title>Current YouTube video</h2>
-            <p data-status role="status" aria-live="polite">Looking for the transcript…</p>
-          </div>
-          <div class="setting-list" aria-label="Study mode settings">
-            <button type="button" class="setting-toggle" data-setting="showEnglish" aria-pressed="true"><span data-target-toggle>Translation</span><i></i></button>
-            <button type="button" class="setting-toggle" data-setting="followAudio" aria-pressed="true"><span>Follow audio</span><i></i></button>
-            <button type="button" class="setting-toggle" data-setting="focusMode" aria-pressed="false"><span>Focus page</span><i></i></button>
-            <button type="button" class="setting-toggle" data-setting="miniPlayer" aria-pressed="true"><span>Mini player</span><i></i></button>
-            <button type="button" class="setting-toggle" data-setting="dictationMode" aria-pressed="false"><span>Dictation</span><i></i></button>
-            <button type="button" class="setting-toggle" data-setting="loopParagraph" aria-pressed="false"><span>Repeat line</span><i></i></button>
-            <button type="button" class="setting-toggle" data-setting="onlineMaps" data-online-setting aria-pressed="false"><span>Online maps</span><i></i></button>
-          </div>
-        </section>
-
         <div class="column-headings">
-          <span class="time-heading">Time</span>
+          <span class="time-heading">Time <small class="verification-chip" data-verification-status data-state="estimated">Caption estimate</small></span>
           <span data-source-heading>Source</span>
           <span class="english-column" data-target-heading>Translation</span>
         </div>
@@ -378,7 +815,7 @@
               </div>
               <button type="button" class="icon-button" data-action="cancel-import" aria-label="Close import dialog">×</button>
             </div>
-            <p>Paste SRT, WebVTT, or copied transcript text containing timestamps. It stays local unless you have explicitly enabled online maps and request cloud translation.</p>
+            <p>Paste SRT, WebVTT, or copied transcript text containing timestamps. It stays local unless you approved the configured online service when activating Écouter.</p>
             <textarea data-import-text spellcheck="false" placeholder="00:00:01.000 --> 00:00:04.000&#10;Bonjour et bienvenue…"></textarea>
             <p class="import-error" data-import-error role="alert"></p>
             <div class="modal-actions">
@@ -417,7 +854,30 @@
         modal: find('[data-modal]'),
         importText: find('[data-import-text]'),
         importError: find('[data-import-error]'),
+        verificationStatus: find('[data-verification-status]'),
       };
+    }
+
+    setVerificationState(state, detail = '') {
+      const supported = new Set(['estimated', 'listening', 'provisional', 'verified', 'unavailable']);
+      this.verificationState = supported.has(state) ? state : 'estimated';
+      if (!this.refs.verificationStatus) return;
+      const labels = {
+        estimated: 'Caption estimate',
+        listening: 'Listening',
+        provisional: 'Checking audio',
+        verified: 'Audio verified',
+        unavailable: 'Caption only',
+      };
+      this.refs.verificationStatus.dataset.state = this.verificationState;
+      this.refs.verificationStatus.textContent = labels[this.verificationState];
+      this.refs.verificationStatus.title = detail || {
+        estimated: 'Word timing is estimated from the available caption cues.',
+        listening: 'Écouter is comparing the playing audio with the transcript.',
+        provisional: 'A provisional audio transcript is being aligned.',
+        verified: 'These word intervals were checked against the playing audio.',
+        unavailable: 'Audio verification is unavailable; caption timing remains active.',
+      }[this.verificationState];
     }
 
     bindInterface() {
@@ -505,9 +965,10 @@
         ? 'und'
         : core.normalizeLanguageTag(this.settings.sourceLanguage);
       this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
-      this.translator?.destroy?.();
-      this.translator = null;
+      this.releaseTranslator();
       this.updateLanguageInterface();
+      this.lastAudioLanguageContextSignature = '';
+      void this.sendAudioLanguageContext();
       await this.loadTranscriptFromPage();
     }
 
@@ -623,6 +1084,7 @@
       if (this.refs.sourceLanguage) this.refs.sourceLanguage.value = this.settings.sourceLanguage || 'auto';
       if (this.refs.targetLanguage) this.refs.targetLanguage.value = this.settings.targetLanguage || 'en';
       this.updateLanguageInterface();
+      this.setVerificationState(this.verificationState);
       if (!this.settings.followAudio) this.setBrowsingTranscript(false);
       if (!this.settings.miniPlayer) this.setMiniPlayer(false);
       else if (this.playerPastViewport && !document.fullscreenElement) this.setMiniPlayer(true);
@@ -692,8 +1154,8 @@
       this.frame = 0;
     }
 
-    async readSupportedTimingMap() {
-      if (!this.currentVideoId) return null;
+    async readSupportedTimingMap(videoId = this.currentVideoId) {
+      if (!videoId) return null;
       if (!channelTimingMapPromise) {
         channelTimingMapPromise = fetch(chrome.runtime.getURL(CHANNEL_TIMING_MAP_PATH))
           .then((response) => {
@@ -707,18 +1169,82 @@
           });
       }
       const map = await channelTimingMapPromise;
-      const videoMap = map?.videos?.[this.currentVideoId];
+      if (!this.isVideoCurrent(videoId)) return null;
+      const videoMap = map?.videos?.[videoId];
       return videoMap ? { ...videoMap, schemaVersion: map.schemaVersion } : null;
     }
 
-    async requestCaptionMetadata() {
+    async requestCaptionMetadata(videoId = this.currentVideoId, { trackOnly = false } = {}) {
       try {
-        const response = await chrome.runtime.sendMessage({ type: CAPTION_DATA_REQUEST });
-        if (!response?.ok || response.data?.videoId !== this.currentVideoId) return null;
+        const response = await chrome.runtime.sendMessage({
+          type: CAPTION_DATA_REQUEST,
+          trackOnly: Boolean(trackOnly),
+        });
+        if (!response?.ok || response.data?.videoId !== videoId || !this.isVideoCurrent(videoId)) return null;
         return response.data;
       } catch (error) {
         console.warn('Écouter could not read caption tracks from the YouTube player.', error);
         return null;
+      }
+    }
+
+    async pollSelectedAudioTrack() {
+      if (!this.active || !this.audioSession || this.audioTrackPollPending) return;
+      const videoId = this.currentVideoId;
+      this.audioTrackPollPending = true;
+      try {
+        const metadata = await this.requestCaptionMetadata(videoId, { trackOnly: true });
+        if (!metadata || !this.isVideoCurrent(videoId)) return;
+        const selected = metadata.selectedAudioTrack;
+        const stableId = String(selected?.id || '').trim();
+        if (!stableId) return;
+        const previousTrackId = this.selectedAudioTrackContext().stableId;
+        this.audioTrackContext = {
+          id: stableId,
+          kind: selected.kind || '',
+          language: core.normalizeLanguageTag(selected.languageCode || 'und'),
+        };
+        this.captionMetadata = {
+          ...(this.captionMetadata || {}),
+          defaultAudioLanguage: metadata.defaultAudioLanguage
+            || this.captionMetadata?.defaultAudioLanguage
+            || '',
+          selectedAudioTrack: selected,
+        };
+        if (!previousTrackId) {
+          this.lastAudioLanguageContextSignature = '';
+          await this.sendAudioLanguageContext();
+          return;
+        }
+        if (stableId === previousTrackId) return;
+
+        // A YouTube audio-track change is a new map identity even though the
+        // watch URL did not change. Hide the old transcript immediately and
+        // drive the background's existing identity-restart handshake.
+        const visibleSignature = this.transcriptSignature(this.extractTranscriptFromPage());
+        const renderedSignature = this.transcriptSignature(this.segments);
+        this.staleTranscriptSignatures = new Set([
+          ...this.staleTranscriptSignatures,
+          visibleSignature,
+          renderedSignature,
+        ].filter(Boolean));
+        this.translationRun += 1;
+        this.acousticRenderRun += 1;
+        this.sourceTrack = null;
+        this.currentStudy = null;
+        this.segments = [];
+        this.lastAcousticSignature = '';
+        this.sourceLanguage = this.settings.sourceLanguage === 'auto'
+          ? 'und'
+          : core.normalizeLanguageTag(this.settings.sourceLanguage);
+        this.releaseTranslator();
+        this.renderRows();
+        this.setStatus('The YouTube audio track changed. Building a separate synchronized map…', 'working');
+        this.lastAudioLanguageContextSignature = '';
+        await this.sendAudioLanguageContext();
+        if (this.isVideoCurrent(videoId)) void this.loadTranscriptFromPage({ preferCache: true });
+      } finally {
+        this.audioTrackPollPending = false;
       }
     }
 
@@ -737,6 +1263,13 @@
       const tracks = metadata?.tracks || [];
       const requested = this.settings.sourceLanguage || 'auto';
       if (requested !== 'auto') return this.chooseCaptionTrack(tracks, requested);
+      const selectedAudioLanguage = this.audibleLanguageHint(metadata);
+      if (selectedAudioLanguage !== 'und') {
+        // The audible track is the source authority. Never render an English
+        // selected/only caption as French merely because YouTube exposed it
+        // first; wait for audio ASR when no matching caption exists.
+        return this.chooseCaptionTrack(tracks, selectedAudioLanguage);
+      }
       return tracks.find((track) => track.vssId && track.vssId === metadata.selectedVssId)
         || (metadata.selectedLanguage ? this.chooseCaptionTrack(tracks, metadata.selectedLanguage) : null)
         || (metadata.defaultAudioLanguage ? this.chooseCaptionTrack(tracks, metadata.defaultAudioLanguage) : null)
@@ -745,23 +1278,49 @@
         || null;
     }
 
+    audibleLanguageHint(metadata = this.captionMetadata) {
+      return core.normalizeLanguageTag(
+        metadata?.selectedAudioTrack?.languageCode || metadata?.defaultAudioLanguage || 'und',
+      );
+    }
+
+    transcriptMatchesAudibleLanguage(segments, metadata = this.captionMetadata) {
+      if (this.settings.sourceLanguage !== 'auto') return true;
+      const audibleLanguage = this.audibleLanguageHint(metadata);
+      if (audibleLanguage === 'und') return true;
+      const sample = (segments || [])
+        .slice(0, 18)
+        .map((segment) => segment.source || segment.french || segment.text || '')
+        .join(' ')
+        .slice(0, 6000);
+      const inferred = core.inferLanguageFromText(sample);
+      if (!inferred || core.primaryLanguage(inferred) === core.primaryLanguage(audibleLanguage)) return true;
+      this.captionLanguageMismatch = true;
+      return false;
+    }
+
     async detectSourceLanguage(segments) {
       const configured = this.settings.sourceLanguage || 'auto';
       if (configured !== 'auto') return core.normalizeLanguageTag(configured);
+      const sample = segments.slice(0, 18).map((segment) => segment.source).join(' ').slice(0, 6000);
+      const inferred = core.inferLanguageFromText(sample);
+      if (inferred) return core.normalizeLanguageTag(inferred);
       const fromTrack = this.sourceTrack?.languageCode || this.captionMetadata?.selectedLanguage;
-      if (fromTrack) return core.normalizeLanguageTag(fromTrack);
+      const metadataLanguage = fromTrack ? core.normalizeLanguageTag(fromTrack) : 'und';
       const DetectorApi = globalThis.LanguageDetector;
-      if (!DetectorApi || !segments.length) return 'und';
+      if (!DetectorApi || !sample) return metadataLanguage;
       try {
         const availability = await DetectorApi.availability();
-        if (!['available', 'readily'].includes(availability)) return 'und';
+        if (!['available', 'readily'].includes(availability)) return metadataLanguage;
         const detector = await DetectorApi.create();
-        const sample = segments.slice(0, 12).map((segment) => segment.source).join(' ').slice(0, 4000);
         const result = await detector.detect(sample);
         detector.destroy?.();
-        return core.normalizeLanguageTag(result?.[0]?.detectedLanguage || 'und');
+        const detected = result?.[0];
+        return Number(detected?.confidence) >= 0.45
+          ? core.normalizeLanguageTag(detected.detectedLanguage || metadataLanguage)
+          : metadataLanguage;
       } catch {
-        return 'und';
+        return metadataLanguage;
       }
     }
 
@@ -773,16 +1332,26 @@
       if (!response.ok) throw new Error(`YouTube captions returned ${response.status}.`);
       const body = await response.text();
       if (!body.trim()) throw new Error('YouTube returned an empty caption track.');
-      return core.parseJson3Captions(JSON.parse(body));
+      return core.parseJson3Captions(JSON.parse(body), targetLanguage || track.languageCode || 'und');
     }
 
-    async loadCaptionsFromPlayer() {
-      const metadata = await this.requestCaptionMetadata();
+    async loadCaptionsFromPlayer(videoId = this.currentVideoId) {
+      const metadata = await this.requestCaptionMetadata(videoId);
       if (!metadata) return [];
+      if (!this.isVideoCurrent(videoId)) return [];
       this.captionMetadata = metadata;
+      this.lastAudioLanguageContextSignature = '';
+      void this.sendAudioLanguageContext();
 
       const sourceTrack = this.chooseSourceTrack(metadata);
       this.sourceTrack = sourceTrack;
+      const selectedAudioLanguage = this.audibleLanguageHint(metadata);
+      const selectedCaptionLanguage = core.normalizeLanguageTag(metadata.selectedLanguage || 'und');
+      this.captionLanguageMismatch = this.settings.sourceLanguage === 'auto'
+        && selectedAudioLanguage !== 'und'
+        && selectedCaptionLanguage !== 'und'
+        && core.primaryLanguage(selectedAudioLanguage) !== core.primaryLanguage(selectedCaptionLanguage)
+        && !sourceTrack;
       this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
       const sourceLabel = this.settings.sourceLanguage === 'auto'
         ? sourceTrack?.name || 'source-language'
@@ -796,7 +1365,13 @@
           console.debug('Écouter is falling back from the caption track to YouTube’s transcript response.', error);
         }
       }
-      if (!source.length) source = core.parseYoutubeTranscriptResponse(metadata.transcript);
+      const transcriptMatchesAudibleSource = selectedAudioLanguage === 'und'
+        || (selectedCaptionLanguage !== 'und'
+          && core.primaryLanguage(selectedAudioLanguage) === core.primaryLanguage(selectedCaptionLanguage));
+      if (!source.length && transcriptMatchesAudibleSource) {
+        source = core.parseYoutubeTranscriptResponse(metadata.transcript);
+      }
+      if (!this.isVideoCurrent(videoId)) return [];
       if (!source.length && sourceTrack) {
         const transcriptReason = metadata.transcript
           ? 'the transcript response contained no readable cue rows'
@@ -806,7 +1381,10 @@
       if (!source.length) return [];
 
       this.sourceLanguage = await this.detectSourceLanguage(source);
+      if (!this.isVideoCurrent(videoId)) return [];
       this.updateLanguageInterface();
+      this.lastAudioLanguageContextSignature = '';
+      void this.sendAudioLanguageContext();
       let target = [];
       const targetTrack = this.chooseCaptionTrack(metadata.tracks, this.targetLanguage);
       try {
@@ -820,7 +1398,26 @@
         console.warn('Écouter loaded source cues but not the optional target-language track.', error);
       }
 
-      return target.length ? core.alignTranslationSegments(source, target) : source;
+      if (!this.isVideoCurrent(videoId)) return [];
+
+      return target.length ? core.alignTranslationSegments(source, target, this.targetLanguage) : source;
+    }
+
+    async waitForContentPlayback(videoId = this.currentVideoId, timeoutMilliseconds = CONTENT_PLAYBACK_WAIT_MS) {
+      const deadline = Date.now() + timeoutMilliseconds;
+      let contentStableSince = 0;
+      while (Date.now() < deadline) {
+        if (!this.isVideoCurrent(videoId)) return false;
+        const player = document.querySelector('#movie_player');
+        if (player && !player.classList.contains('ad-showing')) {
+          if (!contentStableSince) contentStableSince = Date.now();
+          if (Date.now() - contentStableSince >= 500) return true;
+        } else {
+          contentStableSince = 0;
+        }
+        await delay(250);
+      }
+      return this.isVideoCurrent(videoId);
     }
 
     findTranscriptRoot() {
@@ -981,31 +1578,54 @@
 
     async loadTranscriptFromPage({ preferCache = false } = {}) {
       if (!this.active) return;
+      const videoId = this.currentVideoId;
       const run = ++this.translationRun;
+      this.captionLanguageMismatch = false;
       this.setStatus('Finding this video’s transcript…', 'working');
       let cues = [];
+      await this.waitForContentPlayback(videoId);
+      if (!this.isLoadCurrent(videoId, run)) return;
 
       try {
-        cues = await this.loadCaptionsFromPlayer();
+        cues = await this.loadCaptionsFromPlayer(videoId);
       } catch (error) {
         console.debug('Écouter is switching to YouTube’s visible transcript.', error);
       }
-      if (!this.active || run !== this.translationRun) return;
+      if (!this.isLoadCurrent(videoId, run)) return;
 
-      if (!cues.length) cues = this.extractTranscriptFromPage();
-      if (!cues.length) {
+      if (!cues.length && !this.captionLanguageMismatch) {
+        cues = await this.readFreshTranscriptFromPage(videoId, run);
+      }
+      if (!cues.length && !this.captionLanguageMismatch) {
         const opened = await this.openTranscriptPanel();
-        if (!this.active || run !== this.translationRun) return;
+        if (!this.isLoadCurrent(videoId, run)) return;
         if (opened) {
           await delay(350);
-          cues = this.extractTranscriptFromPage();
+          cues = await this.readFreshTranscriptFromPage(videoId, run);
         }
       }
+      if (cues.length && !this.transcriptMatchesAudibleLanguage(cues)) cues = [];
+      if (!this.isLoadCurrent(videoId, run)) return;
       if (!cues.length) {
         this.segments = [];
         this.currentStudy = null;
         this.renderRows();
-        this.setStatus('No transcript is available for this video. You can paste an SRT/VTT file instead.', 'waiting');
+        if (this.audioSession) {
+          const audibleLanguage = core.normalizeLanguageTag(
+            this.captionMetadata?.selectedAudioTrack?.languageCode
+              || this.captionMetadata?.defaultAudioLanguage
+              || 'und',
+          );
+          const visibleCaptionLanguage = core.normalizeLanguageTag(
+            this.captionMetadata?.selectedLanguage || 'und',
+          );
+          this.setVerificationState('listening', 'No caption track was usable, so Écouter is transcribing the playing audio.');
+          this.setStatus(this.captionLanguageMismatch
+            ? `The visible ${languageLabel(visibleCaptionLanguage)} captions do not match the audible ${languageLabel(audibleLanguage)} track. Listening to audio instead…`
+            : 'No usable YouTube captions were found. Listening to the video audio for a transcript…', 'working');
+        } else {
+          this.setStatus('No transcript is available for this video. You can paste an SRT/VTT file instead.', 'waiting');
+        }
         return;
       }
       if (this.sourceLanguage === 'und') {
@@ -1013,27 +1633,36 @@
       }
       this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
       this.updateLanguageInterface();
-      const timingMap = await this.readSupportedTimingMap();
-      if (!this.active || run !== this.translationRun) return;
+      const timingMap = await this.readSupportedTimingMap(videoId);
+      if (!this.isLoadCurrent(videoId, run)) return;
       const study = await this.pipeline.prepare({
         provider: 'youtube',
-        mediaId: this.currentVideoId,
+        mediaId: videoId,
         trackId: this.sourceTrack?.vssId || this.sourceTrack?.languageCode || this.sourceLanguage,
         title: this.captionMetadata?.title || this.refs.title?.textContent || '',
         sourceLanguage: this.sourceLanguage,
         targetLanguage: this.targetLanguage,
         cues,
         timingMap,
-        allowRemote: Boolean(this.settings.onlineMaps && config.studyMapApiBaseUrl),
+        allowRemote: this.canUseOnlineService(),
         translationSource: cues.some((cue) => cue.target) ? 'youtube-caption-track' : '',
       });
-      if (!this.active || run !== this.translationRun) return;
+      if (!this.isLoadCurrent(videoId, run) || study.request.mediaId !== videoId) return;
       this.currentStudy = study;
       this.paragraphSource = study.paragraphSource;
       this.segments = study.paragraphs;
+      this.syncAcousticCaptionBaseline();
+      this.setVerificationState(
+        this.paragraphSource === 'bundled-timing-map' ? 'verified' : 'estimated',
+        this.paragraphSource === 'bundled-timing-map'
+          ? 'This video uses a reviewed, precomputed timing map.'
+          : 'YouTube caption anchors are active while audio verification runs.',
+      );
+      this.staleTranscriptSignatures.clear();
       this.renderRows();
       const channel = this.captionMetadata?.channelName ? ` from ${this.captionMetadata.channelName}` : '';
-      const bilingual = this.segments.some((segment) => segment.target);
+      const translatedCount = this.segments.filter((segment) => segment.target).length;
+      const bilingual = translatedCount === this.segments.length;
       const method = this.paragraphSource === 'bundled-timing-map'
         ? ' using the compatible bundled timing map'
         : study.translationSource === 'online-cache'
@@ -1041,7 +1670,7 @@
           : study.translationSource === 'local-cache'
             ? ' with a fingerprinted local translation map'
             : ' with the reusable local pipeline';
-      this.setStatus(`${this.segments.length} ${bilingual ? 'bilingual' : languageLabel(this.sourceLanguage)} paragraphs built${channel}${method}.`, 'ready');
+      this.setStatus(`${this.segments.length} ${bilingual ? 'bilingual' : languageLabel(this.sourceLanguage)} paragraphs built${channel}${method}${bilingual || !translatedCount ? '' : `; ${translatedCount} translated so far`}.`, 'ready');
       if (!bilingual) void this.fillMissingTranslation();
     }
 
@@ -1051,6 +1680,8 @@
         this.setStatus(`Load the source transcript before capturing a ${targetName} track.`, 'error');
         return;
       }
+      const videoId = this.currentVideoId;
+      const run = ++this.translationRun;
       const targetRows = this.extractTranscriptFromPage();
       if (!targetRows.length) {
         this.setStatus(`No ${targetName} transcript rows are currently visible in YouTube.`, 'error');
@@ -1059,7 +1690,7 @@
 
       const previousTarget = this.segments.map((segment) => segment.target);
       const previousTargetWords = this.segments.map((segment) => segment.targetWords);
-      const aligned = core.alignTranslationSegments(this.segments, targetRows);
+      const aligned = core.alignTranslationSegments(this.segments, targetRows, this.targetLanguage);
       let matched = 0;
       let unchanged = 0;
       this.segments.forEach((segment, index) => {
@@ -1077,6 +1708,7 @@
           this.targetLanguage,
         ));
         segment.englishWords = segment.targetWords;
+        segment.targetTimingAuthority = 'estimated-timestamp-alignment';
         this.refreshEnglishRow(index);
         matched += 1;
       });
@@ -1094,13 +1726,16 @@
         this.setStatus(`The transcript still appears to be ${languageLabel(this.sourceLanguage)}. Select a ${targetName} track in YouTube, then capture again.`, 'error');
       } else {
         this.setStatus(`${matched} ${targetName} rows captured and aligned locally by timestamp.`, 'ready');
-        this.refs.translate.textContent = `${targetName} ready`;
+        if (this.refs.translate) this.refs.translate.textContent = `${targetName} ready`;
         if (this.currentStudy) {
-          this.currentStudy = await this.pipeline.saveTranslations(
-            this.currentStudy,
+          const requestedStudy = this.currentStudy;
+          const savedStudy = await this.pipeline.saveTranslations(
+            requestedStudy,
             this.segments.map((segment) => segment.target),
             'youtube-visible-track',
           );
+          if (!this.isLoadCurrent(videoId, run) || this.currentStudy !== requestedStudy) return;
+          this.currentStudy = savedStudy;
         }
       }
     }
@@ -1110,15 +1745,17 @@
       this.refs.rows.replaceChildren();
       this.rows = [];
       this.activeIndex = -1;
-      this.activeFrenchIndex = -1;
-      this.activeEnglishIndex = -1;
+      this.activeFrenchIndex = [];
+      this.activeEnglishIndex = [];
       this.loopIndex = -1;
       this.refs.empty.hidden = this.segments.length > 0;
-      this.refs.translate.disabled = this.segments.length === 0;
       const targetName = languageLabel(this.targetLanguage);
-      this.refs.translate.textContent = this.segments.some((segment) => segment.target)
-        ? `${targetName} ready`
-        : `Translate to ${targetName}`;
+      if (this.refs.translate) {
+        this.refs.translate.disabled = this.segments.length === 0;
+        this.refs.translate.textContent = this.segments.some((segment) => segment.target)
+          ? `${targetName} ready`
+          : `Translate to ${targetName}`;
+      }
 
       const fragment = document.createDocumentFragment();
       this.segments.forEach((segment, index) => {
@@ -1238,7 +1875,13 @@
     englishWordCues(segment) {
       return Array.isArray(segment.targetWords) && segment.targetWords.length
         ? segment.targetWords
-        : core.buildWordCues(segment.target, segment.start, segment.end, this.targetLanguage);
+        : core.buildAnchoredWordCues(
+          segment.target,
+          segment.words,
+          segment.start,
+          segment.end,
+          this.targetLanguage,
+        );
     }
 
     fillEnglishCell(container, segment, cues = this.englishWordCues(segment)) {
@@ -1249,6 +1892,11 @@
         container.append(placeholder);
         return [];
       }
+      const semantic = segment.targetTimingAuthority === 'semantic-alignment';
+      container.dataset.timingAuthority = semantic ? 'semantic' : 'estimated';
+      container.title = semantic
+        ? 'Target words follow explicit semantic links to source-word audio intervals.'
+        : 'Target-word timing is an estimated visual projection until semantic alignment is available.';
       return this.appendWordButtons(container, cues, this.targetLanguage);
     }
 
@@ -1263,21 +1911,21 @@
 
     updatePlayback() {
       if (!this.video || !this.segments.length) return;
-      const time = this.video.currentTime;
+      const time = Math.max(0, this.video.currentTime);
       const loopSegment = this.segments[this.loopIndex];
       if (this.settings.loopParagraph && loopSegment && time >= loopSegment.end - 0.03) {
-        this.video.currentTime = loopSegment.start;
+        this.video.currentTime = Math.max(0, loopSegment.start);
         return;
       }
       const nextIndex = core.findActiveIndex(this.segments, time);
       if (nextIndex !== this.activeIndex) {
         const previous = this.rows[this.activeIndex];
         previous?.row.classList.remove('is-active');
-        this.clearActiveWord(previous, 'frenchElements', this.activeFrenchIndex);
-        this.clearActiveWord(previous, 'englishElements', this.activeEnglishIndex);
+        this.clearActiveWords(previous, 'frenchElements', this.activeFrenchIndex);
+        this.clearActiveWords(previous, 'englishElements', this.activeEnglishIndex);
         this.activeIndex = nextIndex;
-        this.activeFrenchIndex = -1;
-        this.activeEnglishIndex = -1;
+        this.activeFrenchIndex = [];
+        this.activeEnglishIndex = [];
         if (this.settings.loopParagraph && nextIndex >= 0) this.loopIndex = nextIndex;
         const current = this.rows[nextIndex];
         current?.row.classList.add('is-active');
@@ -1295,26 +1943,31 @@
 
       const model = this.rows[this.activeIndex];
       if (!model) return;
-      this.activeFrenchIndex = this.updateActiveWord(model, 'frenchWords', 'frenchElements', this.activeFrenchIndex, time);
-      this.activeEnglishIndex = this.updateActiveWord(model, 'englishWords', 'englishElements', this.activeEnglishIndex, time);
+      this.activeFrenchIndex = this.updateActiveWords(model, 'frenchWords', 'frenchElements', this.activeFrenchIndex, time);
+      this.activeEnglishIndex = this.updateActiveWords(model, 'englishWords', 'englishElements', this.activeEnglishIndex, time);
     }
 
-    updateActiveWord(model, cueKey, elementKey, previousIndex, time) {
-      const nextIndex = model[cueKey].findIndex((cue) => time >= cue.start && time < cue.end);
-      if (nextIndex === previousIndex) return previousIndex;
-      this.clearActiveWord(model, elementKey, previousIndex);
-      model[elementKey][nextIndex]?.classList.add('is-current');
-      return nextIndex;
+    updateActiveWords(model, cueKey, elementKey, previousIndices, time) {
+      const nextIndices = core.findActiveIndices(model[cueKey], time);
+      if (
+        nextIndices.length === previousIndices.length
+        && nextIndices.every((index, position) => index === previousIndices[position])
+      ) return previousIndices;
+      this.clearActiveWords(model, elementKey, previousIndices);
+      nextIndices.forEach((index) => model[elementKey][index]?.classList.add('is-current'));
+      return nextIndices;
     }
 
-    clearActiveWord(model, elementKey, index) {
-      model?.[elementKey]?.[index]?.classList.remove('is-current');
+    clearActiveWords(model, elementKey, indices) {
+      const active = Array.isArray(indices) ? indices : [indices];
+      active.forEach((index) => model?.[elementKey]?.[index]?.classList.remove('is-current'));
     }
 
     seek(time) {
       if (!this.video || !Number.isFinite(time)) return;
       if (this.settings.loopParagraph) this.loopIndex = core.findActiveIndex(this.segments, time);
-      this.video.currentTime = Math.max(0, Math.min(time, this.video.duration || time));
+      const videoTime = Math.max(0, time);
+      this.video.currentTime = Math.max(0, Math.min(videoTime, this.video.duration || videoTime));
       this.setBrowsingTranscript(false);
       const playResult = this.video.play();
       if (playResult?.catch) playResult.catch(() => undefined);
@@ -1338,26 +1991,31 @@
 
     async fillMissingTranslation() {
       const completedLocally = await this.translateAll({ automatic: true });
-      if (!completedLocally && this.settings.onlineMaps && config.studyMapApiBaseUrl) {
+      if (!completedLocally && this.canUseOnlineService()) {
         await this.requestRemoteTranslation();
       }
     }
 
     async requestRemoteTranslation() {
-      if (!this.currentStudy || !this.settings.onlineMaps || !config.studyMapApiBaseUrl) return false;
+      if (!this.currentStudy || !this.canUseOnlineService()) return false;
+      const videoId = this.currentVideoId;
+      const requestedStudy = this.currentStudy;
       this.setStatus(`Checking the online map service for ${languageLabel(this.targetLanguage)}…`, 'working');
       try {
-        const response = await this.pipeline.requestRemoteTranslation(this.currentStudy);
+        const response = await this.pipeline.requestRemoteTranslation(requestedStudy);
+        if (!this.isVideoCurrent(videoId) || this.currentStudy !== requestedStudy) return false;
         if (!response?.study) {
           this.setStatus('The translation job is queued. The local transcript remains ready while it finishes.', 'waiting');
           return false;
         }
         this.currentStudy = response.study;
         this.segments = response.study.paragraphs;
+        this.acousticReducer?.updateCaptionTranslations(this.segments);
         this.renderRows();
         this.setStatus(`${this.segments.length} bilingual paragraphs loaded from the reusable online pipeline.`, 'ready');
         return true;
       } catch (error) {
+        if (!this.isVideoCurrent(videoId) || this.currentStudy !== requestedStudy) return false;
         console.warn('Écouter online translation failed; local study mode remains available.', error);
         this.setStatus(`Online translation is unavailable: ${error?.message || 'unknown error'}`, 'error');
         return false;
@@ -1366,6 +2024,7 @@
 
     async translateAll({ automatic = false } = {}) {
       if (!this.segments.length) return false;
+      const videoId = this.currentVideoId;
       const sourceName = languageLabel(this.sourceLanguage);
       const targetName = languageLabel(this.targetLanguage);
       if (this.sourceLanguage === 'und') {
@@ -1378,16 +2037,22 @@
       }
       const TranslatorApi = globalThis.Translator;
       if (!TranslatorApi) {
-        if (!automatic && this.settings.onlineMaps) return this.requestRemoteTranslation();
+        if (!automatic && this.canUseOnlineService()) return this.requestRemoteTranslation();
         if (!automatic) this.setStatus(`On-device translation is unavailable. Select ${targetName} in YouTube’s transcript menu, then choose Capture ${targetName}.`, 'error');
         return false;
       }
 
       const run = ++this.translationRun;
-      this.refs.translate.disabled = true;
-      this.refs.translate.textContent = 'Preparing translation…';
+      if (this.refs.translate) {
+        this.refs.translate.disabled = true;
+        this.refs.translate.textContent = 'Preparing translation…';
+      }
 
       try {
+        const translatorPair = this.currentTranslatorPair();
+        if (this.translator && this.translatorPair !== translatorPair) {
+          this.releaseTranslator();
+        }
         if (!this.translator) {
           const availability = await TranslatorApi.availability({
             sourceLanguage: this.sourceLanguage,
@@ -1397,7 +2062,6 @@
             if (automatic) return false;
             throw new Error(`${sourceName} to ${targetName} translation is unavailable in this Chrome installation.`);
           }
-          if (automatic && !['available', 'readily'].includes(availability)) return false;
           this.setStatus(`Preparing Chrome’s on-device ${sourceName}–${targetName} language pack…`, 'working');
           const translator = await TranslatorApi.create({
             sourceLanguage: this.sourceLanguage,
@@ -1409,50 +2073,66 @@
               });
             },
           });
-          if (!this.active || run !== this.translationRun) {
+          if (!this.isLoadCurrent(videoId, run)) {
             translator.destroy?.();
             return;
           }
           this.translator = translator;
+          this.translatorPair = translatorPair;
         }
 
         for (let index = 0; index < this.segments.length; index += 1) {
-          if (!this.active || run !== this.translationRun) return;
+          if (!this.isLoadCurrent(videoId, run)) return;
           const segment = this.segments[index];
           if (!segment.target) {
-            segment.target = String(await this.translator.translate(segment.source)).trim();
+            const translatedText = String(await this.translator.translate(segment.source)).trim();
+            if (!this.isLoadCurrent(videoId, run)) return;
+            segment.target = translatedText;
             segment.english = segment.target;
-            segment.targetWords = [];
+            segment.targetWords = core.buildAnchoredWordCues(
+              translatedText,
+              segment.words,
+              segment.start,
+              segment.end,
+              this.targetLanguage,
+            );
             segment.englishWords = segment.targetWords;
+            segment.targetTimingAuthority = 'estimated-token-warp';
+            this.acousticReducer?.updateCaptionTranslations(this.segments);
             this.refreshEnglishRow(index);
           }
           const percent = Math.round(((index + 1) / this.segments.length) * 100);
-          this.refs.translate.textContent = `Translating… ${percent}%`;
+          if (this.refs.translate) this.refs.translate.textContent = `Translating… ${percent}%`;
           this.setStatus(`Translating locally… ${index + 1} of ${this.segments.length} paragraphs`, 'working');
         }
 
         if (this.currentStudy) {
-          this.currentStudy = await this.pipeline.saveTranslations(
-            this.currentStudy,
+          const requestedStudy = this.currentStudy;
+          const savedStudy = await this.pipeline.saveTranslations(
+            requestedStudy,
             this.segments.map((segment) => segment.target),
             'chrome-on-device',
           );
+          if (!this.isLoadCurrent(videoId, run) || this.currentStudy !== requestedStudy) return;
+          this.currentStudy = savedStudy;
           this.segments = this.currentStudy.paragraphs;
+          this.acousticReducer?.updateCaptionTranslations(this.segments);
           this.renderRows();
         }
-        this.setStatus(`${this.segments.length} bilingual paragraphs ready. Translation stayed on this device.`, 'ready');
-        this.refs.translate.textContent = `${targetName} ready`;
+        this.setStatus(`${this.segments.length} bilingual paragraphs ready on this device. Target-word timing is estimated until semantic alignment is available.`, 'ready');
+        if (this.refs.translate) this.refs.translate.textContent = `${targetName} ready`;
         return true;
       } catch (error) {
+        if (!this.isLoadCurrent(videoId, run)) return false;
         console.error('Écouter translation failed.', error);
         if (!automatic) {
           this.setStatus(error?.message || 'The on-device translation could not be completed.', 'error');
-          this.refs.translate.textContent = 'Try translation again';
+          if (this.refs.translate) this.refs.translate.textContent = 'Try translation again';
         }
         return false;
       } finally {
-        if (this.active && run === this.translationRun) {
-          this.refs.translate.disabled = false;
+        if (this.isLoadCurrent(videoId, run)) {
+          if (this.refs.translate) this.refs.translate.disabled = false;
           this.updateLanguageInterface();
         }
       }
@@ -1470,27 +2150,32 @@
     }
 
     async confirmImport() {
+      const videoId = this.currentVideoId;
+      const run = ++this.translationRun;
       const cues = core.parseCaptionFile(this.refs.importText.value, this.video?.duration);
       if (!cues.length) {
         this.refs.importError.textContent = 'No valid timestamps and caption rows were found.';
         return;
       }
-      this.translationRun += 1;
       this.sourceTrack = null;
       this.sourceLanguage = await this.detectSourceLanguage(cues);
+      if (!this.isLoadCurrent(videoId, run)) return;
       this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
-      this.currentStudy = await this.pipeline.prepare({
+      const study = await this.pipeline.prepare({
         provider: 'local-import',
-        mediaId: this.currentVideoId,
+        mediaId: videoId,
         trackId: 'manual',
         title: this.refs.title?.textContent || '',
         sourceLanguage: this.sourceLanguage,
         targetLanguage: this.targetLanguage,
         cues,
-        allowRemote: Boolean(this.settings.onlineMaps && config.studyMapApiBaseUrl),
+        allowRemote: this.canUseOnlineService(),
       });
+      if (!this.isLoadCurrent(videoId, run) || study.request.mediaId !== videoId) return;
+      this.currentStudy = study;
       this.segments = this.currentStudy.paragraphs;
       this.paragraphSource = this.currentStudy.paragraphSource;
+      this.syncAcousticCaptionBaseline();
       this.renderRows();
       this.closeImport();
       this.updateLanguageInterface();
@@ -1552,7 +2237,6 @@
     }
 
     async handleNavigation() {
-      await delay(350);
       if (!this.active) return;
       const videoId = core.extractVideoId(location.href);
       if (!videoId) {
@@ -1560,27 +2244,52 @@
         return;
       }
       if (videoId === this.currentVideoId) return;
+
+      const navigationRun = ++this.navigationRun;
+      const visibleSignature = this.transcriptSignature(this.extractTranscriptFromPage());
+      const renderedSignature = this.transcriptSignature(this.segments);
+      this.staleTranscriptSignatures = new Set(
+        [visibleSignature, renderedSignature].filter(Boolean),
+      );
+      this.translationRun += 1;
       this.currentVideoId = videoId;
+      this.timingOffset = 0;
       this.captionMetadata = null;
       this.paragraphSource = '';
       this.currentStudy = null;
       this.sourceTrack = null;
+      this.audioSession = null;
+      this.lastAcousticSignature = '';
+      this.lastAudioLanguageContextSignature = '';
+      this.audioTrackContext = null;
+      this.onlineServiceAuthorized = false;
+      this.acousticRenderRun += 1;
+      this.audioTrackPollPending = false;
+      this.nextAudioTrackPollAt = 0;
+      this.acousticReducer?.reset();
+      this.setVerificationState('estimated');
       this.sourceLanguage = this.settings.sourceLanguage === 'auto'
         ? 'und'
         : core.normalizeLanguageTag(this.settings.sourceLanguage);
       this.targetLanguage = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
-      this.translationRun += 1;
+      this.releaseTranslator();
       this.segments = [];
       this.renderRows();
+      this.setStatus('Waiting for the current video’s caption tracks…', 'working');
       this.setMiniPlayer(false);
       this.stopPlayerObserver();
       this.disconnectVideo();
       this.updateVideoHeading();
+      await this.loadTimingOffset(videoId);
+      if (!this.isVideoCurrent(videoId) || navigationRun !== this.navigationRun) return;
       await delay(650);
-      if (!this.active) return;
+      if (!this.isVideoCurrent(videoId) || navigationRun !== this.navigationRun) return;
       await this.ensureMounted();
+      if (!this.isVideoCurrent(videoId) || navigationRun !== this.navigationRun) return;
+      this.updateVideoHeading();
       this.connectVideo();
       this.observePlayer();
+      void this.requestAudioCaptureState();
       void this.loadTranscriptFromPage({ preferCache: true });
     }
 
@@ -1606,6 +2315,10 @@
         return;
       }
       if (!this.host?.isConnected) void this.ensureMounted();
+      if (this.audioSession && Date.now() >= this.nextAudioTrackPollAt) {
+        this.nextAudioTrackPollAt = Date.now() + 2000;
+        void this.pollSelectedAudioTrack();
+      }
       const pageVideo = document.querySelector('video.html5-main-video') || document.querySelector('video');
       if (pageVideo && pageVideo !== this.video) this.connectVideo();
       if (!this.playerContainer?.isConnected) {

@@ -3,13 +3,36 @@
 This folder is a completely standalone Chrome extension. It does not import,
 build, or serve any part of the Écouter website in the parent project.
 
-The extension adds a synchronized multilingual reading and dictation workspace
+The extension adds a synchronized multilingual reading workspace
 below the current YouTube video. It controls the video already playing on
 YouTube; it does not download or rehost the video or audio.
+
+Running the extension in the learner's browser reduces unnecessary copying,
+but does not by itself remove copyright, privacy, contractual, or YouTube Terms
+obligations. Process only media you are allowed to use, and publish the actual
+provider/retention disclosures for any hosted online service.
 
 ## Current features
 
 - User-initiated activation on a YouTube watch page.
+- A dark Écouter exclamation-mark toolbar icon while inactive and a blue icon
+  while study mode is active on that tab.
+- User-initiated tab-audio capture that stops on deactivation, navigation, tab
+  close, or capture-track failure. YouTube remains audible through an explicit
+  Web Audio loopback.
+- A 16 kHz mono AudioWorklet pipeline with four-second windows and one second
+  of overlap. Finalized 0.5–4 second boundary windows preserve speech across
+  brief buffering, pause, seek, and playback-rate changes; raw PCM
+  lives only in a rolling memory buffer and never enters extension storage.
+- A robust piecewise PCM-to-video clock. Pause, seek, buffering, playback-rate,
+  ad, and audio-track changes start new epochs instead of applying one global
+  offset to the entire video.
+- Progressive timing states: **Caption estimate**, **Listening**, **Checking
+  audio**, and **Audio verified** appear in a compact signal beside the time
+  column.
+- Automatic preroll waiting and selected-audio-track detection. Changing
+  YouTube's audio track creates a new isolated session instead of mixing a dub
+  with the previous transcript.
 - Caption cues read directly from the active YouTube player, with the
   visible transcript panel retained as a fallback.
 - Source and target language selectors using BCP-47 language codes.
@@ -17,27 +40,36 @@ YouTube; it does not download or rehost the video or audio.
   when the player makes them available.
 - Local SRT, WebVTT, and timestamped-text import as a fallback.
 - Chrome on-device translation for supported language pairs.
-- Timestamp-aligned capture of a user-selected target-language transcript as a
-  fallback when Chrome's on-device Translator API is unavailable.
-- Website-style paragraph rows with synchronized word underlining.
+- Website-style paragraph rows with one-word-at-a-time underlining. Captions are
+  immediate hints, while matching audio evidence progressively replaces their
+  word intervals; YouTube timestamps are not treated as ground truth.
+- Rolling auto-caption windows are clipped at the next spoken cue, and rows that
+  share a rounded timestamp are sequenced instead of highlighted concurrently.
+- With a semantic bilingual alignment map, target words follow explicit
+  many-to-many source-word links. Without that optional aligner, target timing
+  is visibly useful but estimated by warping token order onto source anchors;
+  it is not claimed as a dictionary-style word correspondence.
+- Strict YouTube navigation isolation: previous rows clear immediately, and
+  delayed caption, translation, or cache results are rejected by video ID.
 - Exact paragraph boundaries and word timing for 44 supported Leo French
   Teacher videos, reconstructed from the transcript visible to the user.
 - A compact bundled map containing timing numbers only—no French transcript,
   English translation, video, or audio.
-- Language-aware paragraph construction for every captioned video, including a
-  repair pass that splits a single oversized YouTube cue.
+- Sentence-aware paragraph construction for every captioned video, including
+  sentence boundaries inside a cue, explicit ASR utterance endings, and a
+  repair pass that never deliberately cuts a known unfinished sentence.
 - SHA-256 caption fingerprints and versioned BaseMap/TranslationMap identities.
+- Versioned AcousticMap/BilingualAlignmentMap identities, monotonic global
+  caption–ASR reconciliation, overlap-safe streaming merges, confidence gates,
+  and many-to-many source/target span links.
+- Captionless speech support through Chrome's local audio Language Model when it
+  is available, or through the optional Deepgram/Qwen online pipeline.
 - Optional online map lookup and queued cloud translation, with strict local
   fallback.
 - Click-to-seek from either language.
 - Follow-audio and Back to current line behavior.
-- Optional distraction-free page layout.
-- Optional lower-right mini-player using the same native YouTube player. It is
-  off by default and can be enabled from the study controls.
 - A local cache of the 64 most recent fingerprinted translation maps, plus local
   display preferences.
-- Dictation mode with local scoring and bounded progress history.
-- Repeat-line playback for paragraph practice.
 
 ## Install locally
 
@@ -52,22 +84,21 @@ No package installation or build step is required.
 ## Use it
 
 1. Open a standard YouTube video page (`youtube.com/watch?...`).
-2. Select the Écouter extension button. It reads the caption tracks attached to
-   the current player and builds readable timed paragraphs automatically.
-3. Confirm the **From** and **To** languages. When a target caption is not
-   already available, choose **Translate**. Chrome may download the language
-   pack the first time; translation then runs on-device.
+2. Select the Écouter extension button. This is the explicit gesture that opens
+   the reader and starts listening to the audible tab. Caption rows render
+   immediately when available; audio evidence upgrades them as the video plays.
+3. Confirm the **From** and **To** languages in the compact header. Écouter first
+   asks YouTube for a translated caption track, then uses Chrome's on-device
+   Translator API when needed. Chrome may download its language pack on first
+   use.
 
-If Chrome's Translator API is unavailable, leave Écouter open, select the
-target or auto-translated track in YouTube's transcript controls, and choose
-**Capture target**. Écouter retains the source rows and aligns the visible
-target rows by timestamp.
+If YouTube selected a dubbed track, choose the language you actually want to
+study in YouTube's **Settings → Audio track** menu. Écouter respects that choice
+and resets the transcript identity when the selected track changes.
 
-Use **Dictation** to hide the source paragraph, type what you hear, and check a
-locally calculated word-level score. **Repeat line** loops the active paragraph.
-
-If YouTube does not provide a transcript, choose **Paste SRT/VTT** and supply a
-timestamped transcript you are authorized to use.
+If YouTube does not provide a transcript, keep the video playing: a compatible
+local model or configured online service builds the source words from audio.
+Pasting an authorized SRT/VTT remains a fast manual fallback.
 
 Selecting the extension button again closes study mode and restores the normal
 YouTube page.
@@ -87,30 +118,72 @@ extension active.
 
 ## Optional online pipeline
 
-The checked-in build has no server URL, so all processing remains local. To
-enable shared online maps, deploy `services/study-map-api`, put its Workers URL
-in `config.js`, reload the extension, and enable **Online maps**. Chrome asks for
-access only to that service origin. See `docs/ARCHITECTURE.md` and
+The checked-in build has no server URL, so audio and text remain local. To
+support arbitrary captionless videos and reusable verified maps, deploy
+`services/study-map-api`, configure its provider secrets, and put its Workers
+URL in `config.js`. For a production service, also configure a same-origin
+`studyMapGrantPath` that exchanges your first-party login session for a
+short-lived, purpose-scoped bearer grant. The extension keeps that grant only
+in service-worker memory. Online processing stays off until the learner opens
+the extension's **Options**, reads the audio/text disclosure, opts in, and
+grants Chrome access to the configured origin. Revoking that preference stops
+active online transports; local study mode remains available. See
+`docs/ARCHITECTURE.md`, `docs/AUDIO_VERIFIED_ALIGNMENT_PIPELINE.md`, and
 `services/study-map-api/README.md`.
 
 ## Deliberate limitations
 
-- The 44 currently supported Leo French Teacher videos retain precomputed numeric
-  paragraph and word timings. Other videos fall back to paragraph grouping and
-  proportional word timing from YouTube's phrase-level cues.
-- Caption-track requests go only to YouTube for the video the user activated.
-  The extension never downloads or copies the video or audio.
+- The 44 currently supported Leo French Teacher videos retain precomputed
+  numeric paragraph and word timings and therefore open instantly. Other videos
+  first show a caption estimate, then improve only the portions the learner has
+  played or that already exist in that learner's short-lived private
+  AcousticMap.
+- Écouter does not silently change YouTube's audio selection. On an auto-dubbed
+  video, the learner must select the French/original track in YouTube; Écouter
+  detects the change, rotates the session identity, and reloads the matching
+  source rather than reusing the previous track's words.
+- A first view cannot audio-verify speech that has not played yet. New results
+  normally trail playback by one bounded recognition window; a cached map can
+  load in a snap.
+- Deepgram word times are useful acoustic estimates. The UI labels timing
+  **Audio verified** only after an optional forced-aligner result passes the
+  structural and coverage gates; otherwise the estimate remains visible and is
+  never misrepresented as verified.
+- With no configured service, captionless support depends on availability of
+  Chrome's local audio-capable Language Model. Caption-based study mode and
+  SRT/VTT import continue to work when that model is absent.
+- Audio recognition cannot guarantee useful output for silent videos,
+  music-only sections, overlapping speakers, or unsupported languages. Those
+  failures degrade to the best valid caption/source map instead of inventing
+  synchronization.
+- Server-approved public *caption* maps may use a shared reusable cache.
+  Arbitrary authenticated videos use a principal-private, short-lived
+  namespace. Browser-captured audio is always principal-private and can never
+  promote an AcousticMap into the public cache.
 - Chrome's on-device Translator API supports a finite set of language pairs.
-  The optional cloud-provider adapter expands coverage when configured.
+  Its no-aligner fallback estimates target timing by token order. The optional
+  cloud translation and cross-lingual aligner expand coverage and supply
+  semantic many-to-many word links when configured.
 - YouTube can change its page structure. Transcript selectors are isolated in
   `content.js` so they can be updated without changing the transcript UI.
 - The on-device Translator API requires a compatible desktop Chrome version.
+- Acoustic identities bind the YouTube video, selected audio track, exact
+  millisecond-rounded duration, derived duration bucket, logical fingerprint,
+  server-resolved model versions, and private owner when applicable. Each
+  uploaded window is independently content-hashed. The current logical
+  fingerprint is not a content-derived proof; a future acoustic-feature
+  fingerprint can additionally detect provider-side media replacement.
 
 ## Folder structure
 
 - `manifest.json` — Manifest V3 declaration and minimal permissions
 - `background.js` — user-action activation and script injection
 - `core.js` — standalone timestamp, caption, and timing utilities
+- `offscreen/` — bounded tab-audio capture, AudioWorklet PCM framing, and the
+  piecewise media clock
+- `packages/acoustic-core/` — provider-neutral reconciliation, validation,
+  paragraph, and bilingual span algorithms
+- `packages/acoustic-client/` — stale-safe progressive audio/caption reducer
 - `packages/study-core/` — reusable Node entry point for the browser core
 - `packages/study-pipeline/` — source-neutral StudyMap orchestration
 - `channel-maps/leo.json` — timing-only maps for supported channel videos

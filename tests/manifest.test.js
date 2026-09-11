@@ -33,9 +33,41 @@ test('keeps package and extension versions synchronized', () => {
   assert.equal(packageJson.version, manifest.version);
 });
 
-test('keeps online access optional and limited to the deployment host family', () => {
-  assert.deepEqual(manifest.optional_host_permissions, ['https://*.workers.dev/*']);
+test('packages the Écouter exclamation mark in inactive and active toolbar states', () => {
+  const background = fs.readFileSync(path.join(extensionRoot, 'background.js'), 'utf8');
+  const content = fs.readFileSync(path.join(extensionRoot, 'content.js'), 'utf8');
+
+  [16, 32, 48, 128].forEach((size) => {
+    const inactivePath = `icons/icon-inactive-${size}.png`;
+    const activePath = `icons/icon-active-${size}.png`;
+    assert.equal(manifest.icons[String(size)], inactivePath);
+    assert.equal(manifest.action.default_icon[String(size)], inactivePath);
+    [inactivePath, activePath].forEach((relativePath) => {
+      const image = fs.readFileSync(path.join(extensionRoot, relativePath));
+      assert.equal(image.readUInt32BE(16), size, `${relativePath} width`);
+      assert.equal(image.readUInt32BE(20), size, `${relativePath} height`);
+    });
+    assert.ok(background.includes(`'${activePath}'`), `${activePath} must be selectable`);
+  });
+
+  assert.match(background, /chrome\.action\.setIcon/);
+  assert.match(background, /Close Écouter study mode/);
+  assert.match(content, /this\.notifyExtensionState\(true\)/);
+  assert.match(content, /this\.notifyExtensionState\(false\)/);
+});
+
+test('keeps online access optional and grants only the configured origin at runtime', () => {
+  assert.ok(manifest.optional_host_permissions.includes('https://*/*'));
+  assert.ok(manifest.optional_host_permissions.includes('http://localhost/*'));
   assert.equal(manifest.host_permissions, undefined);
+  const background = fs.readFileSync(path.join(extensionRoot, 'background.js'), 'utf8');
+  const options = fs.readFileSync(path.join(extensionRoot, 'options.js'), 'utf8');
+  assert.equal(manifest.options_ui.page, 'options.html');
+  assert.match(options, /chrome\.permissions\.request\(\{ origins: \[origin\] \}\)/);
+  assert.match(options, /ecouterCloudAudioConsentV1/);
+  assert.match(options, /chrome\.permissions\.remove/);
+  assert.doesNotMatch(background, /chrome\.permissions\.request/);
+  assert.match(background, /endpoint\.origin !== base\.origin/);
 });
 
 test('packages every script injected by the extension action', () => {

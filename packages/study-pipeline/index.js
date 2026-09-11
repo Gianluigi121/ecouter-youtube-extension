@@ -9,6 +9,18 @@
 
   if (!core) throw new Error('The Écouter study core must be loaded before the pipeline.');
 
+  function compatibleTranslationMap(value, identity, baseMap, targetLanguage, modelVersion) {
+    if (!value || value.id !== identity.id || value.baseMapId !== baseMap.id) return null;
+    if (core.normalizeLanguageTag(value.targetLanguage) !== core.normalizeLanguageTag(targetLanguage)) return null;
+    if (value.modelVersion !== modelVersion || !Array.isArray(value.paragraphs)
+      || value.paragraphs.length !== baseMap.paragraphs.length) return null;
+    const validParagraphs = value.paragraphs.every((paragraph, index) => (
+      paragraph?.paragraphId === `${baseMap.id}:${index}`
+      && typeof paragraph.text === 'string'
+    ));
+    return validParagraphs ? value : null;
+  }
+
   class StudyPipeline {
     constructor(options = {}) {
       this.localRepository = options.localRepository || null;
@@ -35,6 +47,7 @@
     }
 
     async prepare(request) {
+      const canonicalCues = core.canonicalizeTimedCues(request.cues);
       const metadata = {
         provider: request.provider,
         mediaId: request.mediaId,
@@ -57,7 +70,11 @@
       let translationMap = null;
       let translationSource = '';
 
-      if (paragraphs.some((paragraph) => paragraph.target)) {
+      const hasAnyCaptionTranslation = paragraphs.some((paragraph) => paragraph.target);
+      const hasCompleteCaptionTranslation = paragraphs.length > 0
+        && paragraphs.every((paragraph) => paragraph.target);
+
+      if (hasCompleteCaptionTranslation) {
         translationMap = await core.createTranslationMap(
           baseMap.id,
           request.targetLanguage,
@@ -67,16 +84,37 @@
         translationSource = request.translationSource || 'caption-track';
         await this.writeLocalTranslation(translationMap);
       } else {
-        translationMap = await this.readLocalTranslation(identityMap.id);
+        // A translated YouTube track can overlap only part of the source. Keep
+        // those useful rows, but never cache blank entries as a complete map;
+        // local or online translation can fill the missing paragraphs below.
+        if (hasAnyCaptionTranslation) {
+          translationSource = request.translationSource || 'partial-caption-track';
+        }
+        translationMap = compatibleTranslationMap(
+          await this.readLocalTranslation(identityMap.id),
+          identityMap,
+          baseMap,
+          request.targetLanguage,
+          this.translationModelVersion,
+        );
         if (translationMap) translationSource = 'local-cache';
         if (!translationMap && request.allowRemote !== false) {
           try {
-            translationMap = await this.remoteRepository?.getTranslation?.({
-              baseMapId: baseMap.id,
-              translationMapId: identityMap.id,
-              sourceLanguage: baseMap.sourceLanguage,
-              targetLanguage: request.targetLanguage,
-            }) || null;
+            translationMap = compatibleTranslationMap(
+              await this.remoteRepository?.getTranslation?.({
+                baseMapId: baseMap.id,
+                translationMapId: identityMap.id,
+                sourceLanguage: baseMap.sourceLanguage,
+                targetLanguage: request.targetLanguage,
+                translationModelVersion: this.translationModelVersion,
+                baseMap,
+                canonicalCues,
+              }) || null,
+              identityMap,
+              baseMap,
+              request.targetLanguage,
+              this.translationModelVersion,
+            );
             if (translationMap) {
               translationSource = 'online-cache';
               await this.writeLocalTranslation(translationMap);
@@ -93,6 +131,7 @@
 
       return {
         baseMap,
+        canonicalCues,
         translationMapId: identityMap.id,
         translationMap,
         translationSource,
@@ -135,6 +174,7 @@
       if (!this.remoteRepository?.requestTranslation) return null;
       const response = await this.remoteRepository.requestTranslation({
         baseMap: study.baseMap,
+        canonicalCues: study.canonicalCues,
         translationMapId: study.translationMapId,
         targetLanguage: study.targetLanguage,
         translationModelVersion: this.translationModelVersion,
@@ -147,16 +187,30 @@
         })),
       });
       if (!response?.translationMap) return response || null;
-      await this.writeLocalTranslation(response.translationMap);
+      const identity = await core.createTranslationMap(
+        study.baseMap.id,
+        study.targetLanguage,
+        [],
+        { modelVersion: this.translationModelVersion },
+      );
+      const translationMap = compatibleTranslationMap(
+        response.translationMap,
+        identity,
+        study.baseMap,
+        study.targetLanguage,
+        this.translationModelVersion,
+      );
+      if (!translationMap) throw new Error('The online service returned a translation map for a different study layout.');
+      await this.writeLocalTranslation(translationMap);
       return {
         ...response,
         study: {
           ...study,
-          translationMap: response.translationMap,
+          translationMap,
           translationSource: 'online-generated',
           paragraphs: core.applyTranslationMap(
             study.paragraphs,
-            response.translationMap,
+            translationMap,
             study.targetLanguage,
           ),
         },

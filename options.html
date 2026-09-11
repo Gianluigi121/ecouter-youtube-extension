@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Écouter online-processing options</title>
+    <link rel="stylesheet" href="options.css">
+  </head>
+  <body>
+    <main>
+      <p class="eyebrow">ÉCOUTER!</p>
+      <h1>Online processing is optional</h1>
+      <p>Local captions, imports, and available Chrome on-device models work without this setting.</p>
+      <section aria-labelledby="online-heading">
+        <h2 id="online-heading">Audio verification and translation</h2>
+        <label class="choice">
+          <input type="checkbox" data-online-consent>
+          <span>Enable online processing for future Écouter activations</span>
+        </label>
+        <p>When enabled and you activate Écouter on a YouTube video, the extension may send finalized 0.5–4 second windows of that tab's audible audio, video/track identifiers, source transcript text, and timing metadata to the configured Écouter service. The service may send audio to Deepgram and an operator-configured Qwen forced aligner, and may send text to the configured translation/alignment provider.</p>
+        <p>Raw audio is not written to the included service's database or object storage. Browser-audio-derived maps are principal-private, have a bounded retention period, and never enter the shared cache. Only separately approved public caption maps may be shared. Your deployment operator must publish its actual providers and retention policy.</p>
+        <p class="origin" data-origin></p>
+      </section>
+      <div class="actions">
+        <button type="button" data-save>Save preference</button>
+        <span role="status" aria-live="polite" data-status></span>
+      </div>
+    </main>
+    <script src="config.js"></script>
+    <script src="options.js"></script>
+  </body>
+</html>
