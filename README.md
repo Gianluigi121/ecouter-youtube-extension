@@ -28,8 +28,15 @@ provider/retention disclosures for any hosted online service.
   ad, and audio-track changes start new epochs instead of applying one global
   offset to the entire video.
 - Progressive timing states: **Caption estimate**, **Listening**, **Checking
-  audio**, and **Audio verified** appear in a compact signal beside the time
-  column.
+  audio**, and **Audio verified** appear beside the listening-progress meter.
+- A compact session strip shows the current passage, percent complete, and
+  remaining listening time without changing YouTube playback.
+- Focus mode hides YouTube's transcript panel, recommendations, and comments by
+  default while expanding the player and study reader into one wide column;
+  its visible toggle restores the normal YouTube panels at any time.
+- The mini player keeps a compact 16:9 video in the lower-right corner after
+  the main player scrolls out of view, with visible controls to disable or close
+  it when the learner wants a text-only session.
 - Automatic preroll waiting and selected-audio-track detection. Changing
   YouTube's audio track creates a new isolated session instead of mixing a dub
   with the previous transcript.
@@ -51,10 +58,13 @@ provider/retention disclosures for any hosted online service.
   it is not claimed as a dictionary-style word correspondence.
 - Strict YouTube navigation isolation: previous rows clear immediately, and
   delayed caption, translation, or cache results are rejected by video ID.
-- Exact paragraph boundaries and word timing for 44 supported Leo French
-  Teacher videos, reconstructed from the transcript visible to the user.
-- A compact bundled map containing timing numbers only—no French transcript,
-  English translation, video, or audio.
+- Exact packaged paragraph boundaries, French word timing, English text, and
+  bilingual word mapping for the 189 videos already computed by the local
+  website across Leo French Teacher, Adeline Talks, Gaspard Français, and
+  YourBestFrench. Other videos from those channels still use the general
+  pipeline until they have their own reviewed asset.
+- Checksum-verified per-video lesson assets containing text and timing metadata
+  only—never video or audio.
 - Sentence-aware paragraph construction for every captioned video, including
   sentence boundaries inside a cue, explicit ASR utterance endings, and a
   repair pass that never deliberately cuts a known unfinished sentence.
@@ -91,6 +101,10 @@ No package installation or build step is required.
    asks YouTube for a translated caption track, then uses Chrome's on-device
    Translator API when needed. Chrome may download its language pack on first
    use.
+4. Use the **Focus mode** control when you want to show or hide YouTube's native
+   transcript, recommendations, and comments during the session.
+5. Leave **Mini player** on to keep the video visible while reading farther down
+   the transcript, or turn it off from the study strip or the floating player.
 
 If YouTube selected a dubbed track, choose the language you actually want to
 study in YouTube's **Settings → Audio track** menu. Écouter respects that choice
@@ -133,11 +147,10 @@ active online transports; local study mode remains available. See
 
 ## Deliberate limitations
 
-- The 44 currently supported Leo French Teacher videos retain precomputed
-  numeric paragraph and word timings and therefore open instantly. Other videos
-  first show a caption estimate, then improve only the portions the learner has
-  played or that already exist in that learner's short-lived private
-  AcousticMap.
+- The 189 currently computed website lessons retain their reviewed bilingual
+  paragraphs and word maps and therefore open instantly. Uncomputed videos,
+  including new uploads from the same four channels, first show a caption
+  estimate and continue through the general pipeline.
 - Écouter does not silently change YouTube's audio selection. On an auto-dubbed
   video, the learner must select the French/original track in YouTube; Écouter
   detects the change, rotates the session identity, and reloads the matching
@@ -188,6 +201,10 @@ active online transports; local study mode remains available. See
 - `packages/study-pipeline/` — source-neutral StudyMap orchestration
 - `channel-maps/leo.json` — timing-only maps for supported channel videos
 - `scripts/build-channel-map.js` — reproducible timing-map generator
+- `supported-lessons/` — checksum-indexed bilingual assets for exactly the
+  computed local-website videos
+- `scripts/build-supported-lessons.js` and `scripts/supported-channel-catalog.json`
+  — reproducible four-channel supported-library build
 - `content.js` — YouTube adapter, player synchronization, and interface logic
 - `content.css` — styles isolated inside the injected Shadow DOM
 - `tests/` — dependency-free tests for transcript parsing and timing

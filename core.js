@@ -975,6 +975,124 @@
     throw new Error('SHA-256 is unavailable in this environment.');
   }
 
+  function hydrateSupportedLesson(payload, expected = {}) {
+    const fail = (message) => {
+      throw new Error(`Invalid supported lesson: ${message}`);
+    };
+    if (!payload || typeof payload !== 'object') fail('the asset is not an object.');
+    if (payload.schemaVersion !== 1) fail('the schema version is unsupported.');
+    if (payload.provider !== 'youtube') fail('the media provider is unsupported.');
+
+    const videoId = String(payload.videoId || '');
+    const sourceLanguage = normalizeLanguageTag(payload.sourceLanguage);
+    const targetLanguage = normalizeLanguageTag(payload.targetLanguage);
+    const durationSeconds = Number(payload.durationSeconds);
+    if (!videoId || (expected.videoId && videoId !== expected.videoId)) fail('the video identity does not match.');
+    if (expected.channelId && String(payload.channelId || '') !== expected.channelId) fail('the channel identity does not match.');
+    if (expected.sourceLanguage && primaryLanguage(sourceLanguage) !== primaryLanguage(expected.sourceLanguage)) {
+      fail('the source language does not match.');
+    }
+    if (expected.targetLanguage && primaryLanguage(targetLanguage) !== primaryLanguage(expected.targetLanguage)) {
+      fail('the target language does not match.');
+    }
+    if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) fail('the duration is invalid.');
+    const expectedDuration = Number(expected.durationSeconds);
+    const durationTolerance = Math.max(0, Number(expected.durationToleranceSeconds) || 2);
+    if (Number.isFinite(expectedDuration) && expectedDuration > 0
+      && Math.abs(durationSeconds - expectedDuration) > durationTolerance) {
+      fail('the media duration does not match.');
+    }
+
+    const rawSegments = Array.isArray(payload.segments) ? payload.segments : [];
+    if (!rawSegments.length) fail('the asset has no paragraphs.');
+    let previousSegmentEnd = -1;
+    let sourceWordCount = 0;
+    let targetWordCount = 0;
+    const segments = rawSegments.map((rawSegment, segmentIndex) => {
+      const start = Number(rawSegment?.start);
+      const end = Number(rawSegment?.end);
+      const source = decodeCaptionText(String(rawSegment?.source || ''));
+      const target = decodeCaptionText(String(rawSegment?.target || ''));
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+        fail(`paragraph ${segmentIndex + 1} has an invalid interval.`);
+      }
+      if (start < previousSegmentEnd - 0.001) fail(`paragraph ${segmentIndex + 1} overlaps the previous paragraph.`);
+      if (end > durationSeconds + durationTolerance) fail(`paragraph ${segmentIndex + 1} exceeds the media duration.`);
+      if (!source || !target) fail(`paragraph ${segmentIndex + 1} is not bilingual.`);
+      previousSegmentEnd = end;
+
+      const hydrateWords = (tuples, label) => {
+        if (!Array.isArray(tuples) || !tuples.length) fail(`paragraph ${segmentIndex + 1} has no ${label} words.`);
+        return tuples.map((tuple, wordIndex) => {
+          if (!Array.isArray(tuple) || tuple.length < 3) {
+            fail(`paragraph ${segmentIndex + 1}, ${label} word ${wordIndex + 1} is malformed.`);
+          }
+          const word = String(tuple[0] || '').normalize('NFC');
+          const wordStart = Number(tuple[1]);
+          const wordEnd = Number(tuple[2]);
+          if (!word || !Number.isFinite(wordStart) || !Number.isFinite(wordEnd) || wordEnd <= wordStart
+            || wordStart < start - 0.001 || wordEnd > end + 0.001) {
+            fail(`paragraph ${segmentIndex + 1}, ${label} word ${wordIndex + 1} has an invalid interval.`);
+          }
+          const hydrated = { word, start: wordStart, end: wordEnd };
+          if (tuple.length > 3) {
+            const sourceTime = Number(tuple[3]);
+            if (!Number.isFinite(sourceTime) || sourceTime < start - 0.001 || sourceTime > end + 0.001) {
+              fail(`paragraph ${segmentIndex + 1}, ${label} word ${wordIndex + 1} has an invalid source link.`);
+            }
+            hydrated.sourceTime = sourceTime;
+          }
+          return hydrated;
+        });
+      };
+
+      const words = hydrateWords(rawSegment.words, 'source');
+      const targetWords = hydrateWords(rawSegment.targetWords, 'target');
+      if (joinWordTokens(words.map((word) => word.word), sourceLanguage) !== source) {
+        fail(`paragraph ${segmentIndex + 1} source text and word tokens disagree.`);
+      }
+      if (joinWordTokens(targetWords.map((word) => word.word), targetLanguage) !== target) {
+        fail(`paragraph ${segmentIndex + 1} target text and word tokens disagree.`);
+      }
+      sourceWordCount += words.length;
+      targetWordCount += targetWords.length;
+      return {
+        start,
+        end,
+        source,
+        target,
+        words,
+        targetWords,
+        sourceCueCount: 1,
+        targetTimingAuthority: 'semantic-alignment',
+        paragraphBoundaryAuthority: 'reviewed-offline',
+      };
+    });
+
+    const counts = payload.counts || {};
+    if (Number(counts.paragraphs) !== segments.length
+      || Number(counts.sourceWords) !== sourceWordCount
+      || Number(counts.targetWords) !== targetWordCount) {
+      fail('the declared paragraph or word counts do not match the asset.');
+    }
+
+    return {
+      schemaVersion: payload.schemaVersion,
+      datasetVersion: String(payload.datasetVersion || ''),
+      provider: payload.provider,
+      videoId,
+      channelId: String(payload.channelId || ''),
+      channelName: String(payload.channelName || ''),
+      title: String(payload.title || ''),
+      durationSeconds,
+      sourceLanguage,
+      targetLanguage,
+      counts: { paragraphs: segments.length, sourceWords: sourceWordCount, targetWords: targetWordCount },
+      assetHash: String(expected.assetHash || ''),
+      segments: normalizeSegments(segments, durationSeconds),
+    };
+  }
+
   function stripParagraphTiming(paragraph) {
     return {
       start: Math.round(paragraph.start * 1000) / 1000,
@@ -1166,6 +1284,7 @@
     findActiveIndex,
     findActiveIndices,
     groupSegmentsIntoParagraphs,
+    hydrateSupportedLesson,
     inferLanguageFromText,
     isCurrentMediaLoad,
     joinWordTokens,

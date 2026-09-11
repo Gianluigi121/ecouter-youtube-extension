@@ -1,0 +1,24 @@
+{
+  "channels": [
+    {
+      "slug": "leo",
+      "channelId": "UCuZ4Np7Sg_Tu6Geq71JaeeA",
+      "name": "Leo French Teacher"
+    },
+    {
+      "slug": "adeline",
+      "channelId": "UCVPtefCRdBWnqTftTsORUvA",
+      "name": "Adeline Talks"
+    },
+    {
+      "slug": "gaspard",
+      "channelId": "UC_QFBm2uiTOwTwxRJLUjfZQ",
+      "name": "Gaspard Français"
+    },
+    {
+      "slug": "yourbestfrench",
+      "channelId": "UC9AjaiowdQr3YKevuEzlNbQ",
+      "name": "YourBestFrench"
+    }
+  ]
+}

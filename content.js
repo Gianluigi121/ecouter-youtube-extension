@@ -25,8 +25,8 @@
   const DEFAULT_SETTINGS = {
     showEnglish: true,
     followAudio: true,
-    focusMode: false,
-    miniPlayer: false,
+    focusMode: true,
+    miniPlayer: true,
     sourceLanguage: 'auto',
     targetLanguage: 'en',
     onlineMaps: false,
@@ -34,12 +34,13 @@
     loopParagraph: false,
   };
 
-  const SETTINGS_SCHEMA_VERSION = 5;
+  const SETTINGS_SCHEMA_VERSION = 7;
   const CAPTION_DATA_REQUEST = 'ecouter:get-caption-data';
   const EXTENSION_STATE_REQUEST = 'ecouter:set-action-state';
   const STUDY_API_REQUEST = 'ecouter:study-api';
   const STUDY_API_PERMISSION_REQUEST = 'ecouter:request-study-api-permission';
   const AUDIO_CAPTURE_STATE = 'ecouter:audio-capture-state';
+  const AUDIO_CAPTURE_STOP_REQUEST = 'ecouter:audio-capture-stop-request';
   const AUDIO_CAPTURE_STATUS_REQUEST = 'ecouter:audio-capture-status-request';
   const AUDIO_CLOCK_STATE = 'ecouter:audio-clock-state';
   const AUDIO_LOCAL_TRANSCRIPT = 'ecouter:audio-local-transcript';
@@ -53,7 +54,10 @@
   const TRANSLATION_CACHE_LIMIT = 64;
   const CONTENT_PLAYBACK_WAIT_MS = 30000;
   const CHANNEL_TIMING_MAP_PATH = 'channel-maps/leo.json';
+  const SUPPORTED_LESSON_INDEX_PATH = 'supported-lessons/index.json';
   let channelTimingMapPromise = null;
+  let supportedLessonIndexPromise = null;
+  const supportedLessonPromises = new Map();
 
   const TRANSCRIPT_SEGMENT_SELECTOR = [
     'ytd-transcript-segment-renderer',
@@ -186,6 +190,7 @@
       this.captionMetadata = null;
       this.paragraphSource = '';
       this.currentStudy = null;
+      this.supportedLesson = null;
       this.sourceLanguage = 'und';
       this.targetLanguage = 'en';
       this.sourceTrack = null;
@@ -200,6 +205,7 @@
       this.captionLanguageMismatch = false;
       this.audioTrackPollPending = false;
       this.nextAudioTrackPollAt = 0;
+      this.lastSessionProgressSignature = '';
       // The optional-service origin permission is granted only from the
       // disclosure-rich Options page. A fresh activation snapshots that
       // choice for this capture; a configured URL alone is never consent.
@@ -305,6 +311,7 @@
       this.captionMetadata = null;
       this.paragraphSource = '';
       this.currentStudy = null;
+      this.supportedLesson = null;
       this.sourceTrack = null;
       this.audioSession = null;
       this.lastAcousticSignature = '';
@@ -353,6 +360,18 @@
       } catch (error) {
         console.debug('Écouter audio verification is not available in this Chrome session.', error);
         if (this.segments.length) this.setVerificationState('unavailable');
+      }
+    }
+
+    async stopAudioForSupportedLesson(sessionId = '') {
+      try {
+        await chrome.runtime.sendMessage({
+          type: AUDIO_CAPTURE_STOP_REQUEST,
+          reason: 'supported-offline-lesson',
+          sessionId: String(sessionId || ''),
+        });
+      } catch (error) {
+        console.debug('Écouter could not stop redundant audio capture for the supported lesson.', error);
       }
     }
 
@@ -409,6 +428,13 @@
         if (!message.sessionId || message.sessionId === this.audioSession?.sessionId) {
           this.audioSession = null;
           this.acousticReducer?.reset();
+          if (this.supportedLesson) {
+            this.setVerificationState(
+              'reviewed',
+              'This exact video uses packaged, reviewed lesson data from the local website library.',
+            );
+            return;
+          }
           this.setVerificationState(
             this.segments.length ? 'unavailable' : 'estimated',
             this.segments.length
@@ -419,6 +445,16 @@
         return;
       }
       if (!message.sessionId || message.videoId !== this.currentVideoId) return;
+      if (this.supportedLesson) {
+        this.audioSession = null;
+        this.acousticReducer?.reset();
+        this.setVerificationState(
+          'reviewed',
+          'This exact video uses packaged, reviewed lesson data from the local website library.',
+        );
+        void this.stopAudioForSupportedLesson(message.sessionId);
+        return;
+      }
       this.onlineServiceAuthorized = Boolean(message.cloudUploadEnabled && config.studyMapApiBaseUrl);
       const next = {
         sessionId: String(message.sessionId),
@@ -509,7 +545,7 @@
     }
 
     syncAcousticCaptionBaseline() {
-      if (!this.acousticReducer || !this.audioSession || !this.segments.length) return;
+      if (this.supportedLesson || !this.acousticReducer || !this.audioSession || !this.segments.length) return;
       this.acousticReducer.setTargetLanguage(this.targetLanguage);
       this.acousticReducer.setCaptions(this.segments, this.sourceLanguage);
       void this.sendAudioLanguageContext();
@@ -534,7 +570,7 @@
     }
 
     async applyAcousticEvidence(message) {
-      if (!this.acousticReducer || !this.audioSession || !this.active) return;
+      if (this.supportedLesson || !this.acousticReducer || !this.audioSession || !this.active) return;
       this.acousticReducer.setTargetLanguage(this.targetLanguage);
       this.acousticReducer.updateCaptionTranslations(this.segments);
       const videoId = this.currentVideoId;
@@ -656,15 +692,18 @@
     async loadSettings() {
       try {
         const stored = await chrome.storage.local.get(['ecouterSettings', 'ecouterSettingsSchema']);
+        const storedSchema = Number(stored.ecouterSettingsSchema) || 0;
         this.settings = { ...DEFAULT_SETTINGS, ...(stored.ecouterSettings || {}) };
-        if (stored.ecouterSettingsSchema !== SETTINGS_SCHEMA_VERSION) {
-          this.settings.showEnglish = true;
-          this.settings.followAudio = true;
-          this.settings.miniPlayer = false;
-          this.settings.focusMode = false;
-          this.settings.onlineMaps = false;
-          this.settings.dictationMode = false;
-          this.settings.loopParagraph = false;
+        if (storedSchema !== SETTINGS_SCHEMA_VERSION) {
+          if (storedSchema < 5) {
+            this.settings.showEnglish = true;
+            this.settings.followAudio = true;
+            this.settings.onlineMaps = false;
+            this.settings.dictationMode = false;
+            this.settings.loopParagraph = false;
+          }
+          if (storedSchema < 6) this.settings.focusMode = true;
+          if (storedSchema < 7) this.settings.miniPlayer = true;
           await chrome.storage.local.set({
             ecouterSettings: this.settings,
             ecouterSettingsSchema: SETTINGS_SCHEMA_VERSION,
@@ -761,7 +800,7 @@
 
       const style = document.createElement('style');
       try {
-        const response = await fetch(chrome.runtime.getURL('content.css'));
+        const response = await fetch(chrome.runtime.getURL('content.css'), { cache: 'no-store' });
         if (!response.ok) throw new Error(`Stylesheet request failed with ${response.status}.`);
         style.textContent = await response.text();
       } catch (error) {
@@ -785,8 +824,44 @@
           <span class="screen-reader-status" data-status role="status" aria-live="polite">Looking for the transcript…</span>
         </header>
 
+        <div class="study-strip">
+          <div class="session-overview">
+            <span class="session-mark" aria-hidden="true">▶</span>
+            <span class="session-copy">
+              <small>Listening session</small>
+              <strong data-session-progress-title>One line at a time</strong>
+              <span data-session-progress-detail>Preparing your transcript…</span>
+            </span>
+          </div>
+          <div class="session-meter">
+            <div class="session-meter-meta">
+              <span data-session-progress-count>0%</span>
+              <small class="verification-chip" data-verification-status data-state="estimated">Caption estimate</small>
+            </div>
+            <div class="session-meter-track" data-session-progress role="progressbar" aria-label="Listening progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <span data-session-progress-bar></span>
+            </div>
+          </div>
+          <div class="study-actions">
+            <button type="button" class="focus-toggle" data-setting="focusMode" aria-pressed="true">
+              <span class="focus-toggle-mark" aria-hidden="true"></span>
+              <span class="focus-toggle-copy">
+                <strong data-focus-label>Focus mode</strong>
+                <small data-focus-detail>YouTube panels hidden</small>
+              </span>
+            </button>
+            <button type="button" class="focus-toggle mini-player-toggle" data-setting="miniPlayer" aria-pressed="true">
+              <span class="focus-toggle-mark" aria-hidden="true"></span>
+              <span class="focus-toggle-copy">
+                <strong>Mini player</strong>
+                <small data-mini-player-detail>Appears while reading</small>
+              </span>
+            </button>
+          </div>
+        </div>
+
         <div class="column-headings">
-          <span class="time-heading">Time <small class="verification-chip" data-verification-status data-state="estimated">Caption estimate</small></span>
+          <span class="time-heading">Time</span>
           <span data-source-heading>Source</span>
           <span class="english-column" data-target-heading>Translation</span>
         </div>
@@ -855,11 +930,21 @@
         importText: find('[data-import-text]'),
         importError: find('[data-import-error]'),
         verificationStatus: find('[data-verification-status]'),
+        sessionProgress: find('[data-session-progress]'),
+        sessionProgressBar: find('[data-session-progress-bar]'),
+        sessionProgressTitle: find('[data-session-progress-title]'),
+        sessionProgressDetail: find('[data-session-progress-detail]'),
+        sessionProgressCount: find('[data-session-progress-count]'),
+        focusToggle: find('[data-setting="focusMode"]'),
+        focusLabel: find('[data-focus-label]'),
+        focusDetail: find('[data-focus-detail]'),
+        miniPlayerToggle: find('[data-setting="miniPlayer"]'),
+        miniPlayerDetail: find('[data-mini-player-detail]'),
       };
     }
 
     setVerificationState(state, detail = '') {
-      const supported = new Set(['estimated', 'listening', 'provisional', 'verified', 'unavailable']);
+      const supported = new Set(['estimated', 'listening', 'provisional', 'verified', 'reviewed', 'unavailable']);
       this.verificationState = supported.has(state) ? state : 'estimated';
       if (!this.refs.verificationStatus) return;
       const labels = {
@@ -867,6 +952,7 @@
         listening: 'Listening',
         provisional: 'Checking audio',
         verified: 'Audio verified',
+        reviewed: 'Reviewed offline',
         unavailable: 'Caption only',
       };
       this.refs.verificationStatus.dataset.state = this.verificationState;
@@ -876,6 +962,7 @@
         listening: 'Écouter is comparing the playing audio with the transcript.',
         provisional: 'A provisional audio transcript is being aligned.',
         verified: 'These word intervals were checked against the playing audio.',
+        reviewed: 'This exact video uses packaged paragraph, source-word, and bilingual mapping data from the reviewed lesson library.',
         unavailable: 'Audio verification is unavailable; caption timing remains active.',
       }[this.verificationState];
     }
@@ -960,6 +1047,7 @@
     async reloadForLanguageChange() {
       this.translationRun += 1;
       this.currentStudy = null;
+      this.supportedLesson = null;
       this.sourceTrack = null;
       this.sourceLanguage = this.settings.sourceLanguage === 'auto'
         ? 'und'
@@ -986,7 +1074,7 @@
       }, { signal });
       window.addEventListener('yt-navigate-finish', () => void this.handleNavigation(), { signal });
       document.addEventListener('fullscreenchange', () => {
-        if (document.fullscreenElement) this.setMiniPlayer(false);
+        this.setMiniPlayer(this.shouldShowMiniPlayer());
       }, { signal });
     }
 
@@ -997,9 +1085,13 @@
       this.pageStyle.textContent = `
         #ecouter-extension-root { display: block !important; width: 100% !important; margin: 28px 0 34px !important; contain: layout style; }
         html.ecouter-focus-mode ytd-watch-flexy #comments,
-        html.ecouter-focus-mode ytd-watch-flexy #related { display: none !important; }
-        html.ecouter-focus-mode ytd-watch-flexy #primary { width: 100% !important; max-width: none !important; margin: 0 auto !important; }
-        html.ecouter-focus-mode ytd-watch-flexy #primary-inner { max-width: 1280px !important; margin: 0 auto !important; }
+        html.ecouter-focus-mode ytd-watch-flexy #related,
+        html.ecouter-focus-mode ytd-watch-flexy #secondary,
+        html.ecouter-focus-mode ytd-engagement-panel-section-list-renderer[target-id*="transcript" i],
+        html.ecouter-focus-mode ytd-engagement-panel-section-list-renderer[data-target-id*="transcript" i] { display: none !important; }
+        html.ecouter-focus-mode ytd-watch-flexy #columns { width: 100% !important; justify-content: center !important; }
+        html.ecouter-focus-mode ytd-watch-flexy #primary { flex: 1 1 100% !important; width: 100% !important; min-width: 0 !important; max-width: none !important; margin: 0 auto !important; }
+        html.ecouter-focus-mode ytd-watch-flexy #primary-inner { width: 100% !important; max-width: 1180px !important; margin: 0 auto !important; }
         [data-ecouter-mini-player="true"] {
           position: fixed !important;
           right: 18px !important;
@@ -1007,63 +1099,77 @@
           left: auto !important;
           top: auto !important;
           z-index: 2147483645 !important;
-          width: min(390px, calc(100vw - 36px)) !important;
+          width: min(336px, calc(100vw - 36px)) !important;
           min-width: 0 !important;
-          max-width: 390px !important;
-          height: auto !important;
+          max-width: 336px !important;
+          height: 189px !important;
           min-height: 0 !important;
-          max-height: 220px !important;
+          max-height: 189px !important;
           aspect-ratio: 16 / 9 !important;
+          isolation: isolate !important;
           margin: 0 !important;
           padding: 0 !important;
           overflow: hidden !important;
-          border: 1px solid rgba(151, 174, 207, .9) !important;
-          border-radius: 12px !important;
+          border: 1px solid rgba(255, 255, 255, .26) !important;
+          border-radius: 14px !important;
           background: #081120 !important;
-          box-shadow: 0 24px 68px rgba(4, 13, 30, .38) !important;
+          box-shadow: 0 18px 50px rgba(4, 13, 30, .34) !important;
         }
-        [data-ecouter-mini-player="true"] #player-container-inner,
-        [data-ecouter-mini-player="true"] #player-container,
+        [data-ecouter-mini-player="true"] ytd-player,
+        [data-ecouter-mini-player="true"] ytd-player > #container,
         [data-ecouter-mini-player="true"] #movie_player,
-        [data-ecouter-mini-player="true"] ytd-player {
+        [data-ecouter-mini-player="true"] .html5-video-container {
+          position: absolute !important;
+          inset: 0 !important;
+          display: block !important;
           width: 100% !important;
           min-width: 0 !important;
-          max-width: 100% !important;
+          max-width: none !important;
           height: 100% !important;
           min-height: 0 !important;
-          max-height: 100% !important;
+          max-height: none !important;
         }
         [data-ecouter-mini-player="true"] video.html5-main-video {
+          position: absolute !important;
+          inset: 0 !important;
+          display: block !important;
+          visibility: visible !important;
           width: 100% !important;
           min-width: 0 !important;
           max-width: 100% !important;
           height: 100% !important;
           min-height: 0 !important;
           max-height: 100% !important;
+          margin: auto !important;
+          opacity: 1 !important;
+          transform: none !important;
           object-fit: contain !important;
         }
         #ecouter-mini-close {
-          position: fixed !important;
-          right: 25px !important;
-          bottom: 208px !important;
+          position: absolute !important;
+          top: 7px !important;
+          right: 7px !important;
+          bottom: auto !important;
+          left: auto !important;
           z-index: 2147483647 !important;
           display: grid !important;
-          width: 30px !important;
-          height: 30px !important;
+          width: 36px !important;
+          height: 36px !important;
           place-items: center !important;
           padding: 0 !important;
           border: 1px solid rgba(255,255,255,.5) !important;
           border-radius: 50% !important;
           background: rgba(5,16,35,.88) !important;
           color: white !important;
-          font: 22px/1 system-ui !important;
+          font: 24px/1 system-ui !important;
           cursor: pointer !important;
           box-shadow: 0 4px 16px rgba(0,0,0,.24) !important;
         }
+        #ecouter-mini-close:hover { background: rgba(5,16,35,.98) !important; }
+        #ecouter-mini-close:focus-visible { outline: 3px solid #8ab4ff !important; outline-offset: 2px !important; }
         @media (max-width: 720px) {
           #ecouter-extension-root { margin-top: 18px !important; }
-          [data-ecouter-mini-player="true"] { right: 10px !important; bottom: 10px !important; width: min(310px, calc(100vw - 20px)) !important; max-width: 310px !important; max-height: 175px !important; }
-          #ecouter-mini-close { right: 16px !important; bottom: 164px !important; }
+          [data-ecouter-mini-player="true"] { right: 10px !important; bottom: 10px !important; width: min(288px, calc(100vw - 20px)) !important; max-width: 288px !important; height: 162px !important; max-height: 162px !important; }
         }
       `;
       document.documentElement.append(this.pageStyle);
@@ -1079,6 +1185,39 @@
         button.setAttribute('aria-pressed', String(enabled));
         button.classList.toggle('is-on', enabled);
       });
+      const focusEnabled = Boolean(this.settings.focusMode);
+      if (this.refs.focusToggle) {
+        this.refs.focusToggle.setAttribute(
+          'aria-label',
+          focusEnabled ? 'Show YouTube side panels' : 'Hide YouTube side panels',
+        );
+        this.refs.focusToggle.title = focusEnabled
+          ? 'Show YouTube transcript, recommendations, and comments'
+          : 'Hide YouTube side panels and comments while studying';
+      }
+      if (this.refs.focusLabel) {
+        this.refs.focusLabel.textContent = focusEnabled ? 'Focus mode' : 'YouTube panels';
+      }
+      if (this.refs.focusDetail) {
+        this.refs.focusDetail.textContent = focusEnabled
+          ? 'YouTube panels hidden'
+          : 'Transcript and suggestions visible';
+      }
+      const miniPlayerEnabled = Boolean(this.settings.miniPlayer);
+      if (this.refs.miniPlayerToggle) {
+        this.refs.miniPlayerToggle.setAttribute(
+          'aria-label',
+          miniPlayerEnabled ? 'Disable mini video player' : 'Enable mini video player',
+        );
+        this.refs.miniPlayerToggle.title = miniPlayerEnabled
+          ? 'Keep a small video in the lower-right corner while reading'
+          : 'Keep the video in its normal position';
+      }
+      if (this.refs.miniPlayerDetail) {
+        this.refs.miniPlayerDetail.textContent = miniPlayerEnabled
+          ? 'Appears while reading'
+          : 'Stays with the page';
+      }
       const onlineSetting = this.shadow.querySelector('[data-online-setting]');
       if (onlineSetting) onlineSetting.hidden = !config.studyMapApiBaseUrl;
       if (this.refs.sourceLanguage) this.refs.sourceLanguage.value = this.settings.sourceLanguage || 'auto';
@@ -1087,7 +1226,7 @@
       this.setVerificationState(this.verificationState);
       if (!this.settings.followAudio) this.setBrowsingTranscript(false);
       if (!this.settings.miniPlayer) this.setMiniPlayer(false);
-      else if (this.playerPastViewport && !document.fullscreenElement) this.setMiniPlayer(true);
+      else if (this.playerPastViewport) this.setMiniPlayer(this.shouldShowMiniPlayer());
     }
 
     updateLanguageInterface() {
@@ -1152,6 +1291,109 @@
     stopFrameLoop() {
       window.cancelAnimationFrame(this.frame);
       this.frame = 0;
+    }
+
+    async readSupportedLesson(videoId = this.currentVideoId) {
+      if (!videoId) return null;
+      const requestedSource = this.settings.sourceLanguage || 'auto';
+      const requestedTarget = core.normalizeLanguageTag(this.settings.targetLanguage || 'en');
+      if ((requestedSource !== 'auto' && core.primaryLanguage(requestedSource) !== 'fr')
+        || core.primaryLanguage(requestedTarget) !== 'en') return null;
+
+      if (!supportedLessonIndexPromise) {
+        supportedLessonIndexPromise = fetch(chrome.runtime.getURL(SUPPORTED_LESSON_INDEX_PATH), { cache: 'no-store' })
+          .then(async (response) => {
+            if (!response.ok) throw new Error(`Supported lesson index request failed with ${response.status}.`);
+            const index = await response.json();
+            if (index?.schemaVersion !== 1 || !index.lessons || typeof index.lessons !== 'object') {
+              throw new Error('The supported lesson index is invalid.');
+            }
+            return index;
+          })
+          .catch((error) => {
+            supportedLessonIndexPromise = null;
+            console.warn('Écouter could not load the packaged supported lesson index.', error);
+            return null;
+          });
+      }
+      const index = await supportedLessonIndexPromise;
+      if (!index || !this.isVideoCurrent(videoId)) return null;
+      const entry = index.lessons[videoId];
+      if (!entry) return null;
+      const assetPath = String(entry.path || '');
+      if (!/^supported-lessons\/[\p{L}\p{N}._/-]+\.json$/u.test(assetPath) || assetPath.includes('..')) {
+        console.warn('Écouter rejected an unsafe supported lesson path.');
+        return null;
+      }
+
+      if (!supportedLessonPromises.has(videoId)) {
+        const promise = fetch(chrome.runtime.getURL(assetPath), { cache: 'no-store' })
+          .then(async (response) => {
+            if (!response.ok) throw new Error(`Supported lesson request failed with ${response.status}.`);
+            const text = await response.text();
+            const digest = await core.sha256(text);
+            if (!entry.sha256 || digest !== entry.sha256) {
+              throw new Error('The supported lesson checksum does not match its index.');
+            }
+            return core.hydrateSupportedLesson(JSON.parse(text), {
+              videoId,
+              channelId: String(entry.channelId || ''),
+              durationSeconds: this.video?.duration,
+              durationToleranceSeconds: 2,
+              sourceLanguage: 'fr',
+              targetLanguage: 'en',
+              assetHash: digest,
+            });
+          })
+          .catch((error) => {
+            supportedLessonPromises.delete(videoId);
+            console.warn(`Écouter rejected the packaged lesson for ${videoId}.`, error);
+            return null;
+          });
+        supportedLessonPromises.set(videoId, promise);
+      }
+      const lesson = await supportedLessonPromises.get(videoId);
+      return this.isVideoCurrent(videoId) ? lesson : null;
+    }
+
+    adoptSupportedLesson(lesson) {
+      const videoId = this.currentVideoId;
+      this.supportedLesson = lesson;
+      this.sourceLanguage = lesson.sourceLanguage;
+      this.targetLanguage = lesson.targetLanguage;
+      this.sourceTrack = null;
+      this.paragraphSource = 'supported-offline-lesson';
+      this.segments = lesson.segments;
+      this.currentStudy = {
+        request: {
+          provider: 'youtube',
+          mediaId: videoId,
+          sourceLanguage: lesson.sourceLanguage,
+          targetLanguage: lesson.targetLanguage,
+        },
+        baseMap: { id: `supported:${lesson.assetHash || lesson.datasetVersion}:${videoId}` },
+        paragraphs: this.segments,
+        paragraphSource: this.paragraphSource,
+        translationSource: this.paragraphSource,
+      };
+      const capturedSessionId = this.audioSession?.sessionId || '';
+      this.audioSession = null;
+      this.onlineServiceAuthorized = false;
+      this.lastAcousticSignature = '';
+      this.lastAudioLanguageContextSignature = '';
+      this.acousticReducer?.reset();
+      this.updateLanguageInterface();
+      this.staleTranscriptSignatures.clear();
+      this.renderRows();
+      this.setVerificationState(
+        'reviewed',
+        'This exact video uses its packaged, reviewed paragraph and bilingual word map.',
+      );
+      this.setStatus(
+        `${this.segments.length} bilingual paragraphs loaded from the reviewed ${lesson.channelName || 'local website'} lesson library.`,
+        'ready',
+      );
+      void this.stopAudioForSupportedLesson(capturedSessionId);
     }
 
     async readSupportedTimingMap(videoId = this.currentVideoId) {
@@ -1232,6 +1474,7 @@
         this.acousticRenderRun += 1;
         this.sourceTrack = null;
         this.currentStudy = null;
+        this.supportedLesson = null;
         this.segments = [];
         this.lastAcousticSignature = '';
         this.sourceLanguage = this.settings.sourceLanguage === 'auto'
@@ -1465,37 +1708,44 @@
 
       // The transcript lives beside the player. Keep it available while the
       // fallback opens, even when an older saved Focus-page setting was on.
+      const restoreFocusMode = Boolean(this.settings.focusMode);
       document.documentElement.classList.remove('ecouter-focus-mode');
+      try {
+        const expandedPanel = [...document.querySelectorAll(TRANSCRIPT_PANEL_SELECTOR)]
+          .find((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+        if (expandedPanel && await this.waitForTranscriptSegments(3500)) return true;
 
-      const expandedPanel = [...document.querySelectorAll(TRANSCRIPT_PANEL_SELECTOR)]
-        .find((panel) => panel.getAttribute('visibility') === 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
-      if (expandedPanel && await this.waitForTranscriptSegments(3500)) return true;
-
-      const transcriptButtonSelectors = [
-        'ytd-video-description-transcript-section-renderer button',
-        'button[aria-label="Show transcript" i]',
-        'ytd-button-renderer button[aria-label*="transcript" i]',
-      ];
-      let transcriptButton = null;
-      for (let attempt = 0; attempt < 15 && !transcriptButton; attempt += 1) {
-        transcriptButton = this.findVisibleElement(transcriptButtonSelectors);
-        if (transcriptButton) break;
-        const expandButton = this.findVisibleElement([
-          '#description-inline-expander #expand',
-          'ytd-text-inline-expander #expand',
-          'tp-yt-paper-button#expand',
-        ]);
-        if (expandButton) {
-          expandButton.click();
-          await delay(450);
+        const transcriptButtonSelectors = [
+          'ytd-video-description-transcript-section-renderer button',
+          'button[aria-label="Show transcript" i]',
+          'ytd-button-renderer button[aria-label*="transcript" i]',
+        ];
+        let transcriptButton = null;
+        for (let attempt = 0; attempt < 15 && !transcriptButton; attempt += 1) {
           transcriptButton = this.findVisibleElement(transcriptButtonSelectors);
+          if (transcriptButton) break;
+          const expandButton = this.findVisibleElement([
+            '#description-inline-expander #expand',
+            'ytd-text-inline-expander #expand',
+            'tp-yt-paper-button#expand',
+          ]);
+          if (expandButton) {
+            expandButton.click();
+            await delay(450);
+            transcriptButton = this.findVisibleElement(transcriptButtonSelectors);
+          }
+          if (!transcriptButton) await delay(550);
         }
-        if (!transcriptButton) await delay(550);
-      }
 
-      if (!transcriptButton) return false;
-      transcriptButton.click();
-      return this.waitForTranscriptSegments();
+        if (!transcriptButton) return false;
+        transcriptButton.click();
+        const found = await this.waitForTranscriptSegments();
+        return found;
+      } finally {
+        if (restoreFocusMode && this.active) {
+          document.documentElement.classList.add('ecouter-focus-mode');
+        }
+      }
     }
 
     extractTranscriptFromPage() {
@@ -1585,6 +1835,14 @@
       let cues = [];
       await this.waitForContentPlayback(videoId);
       if (!this.isLoadCurrent(videoId, run)) return;
+
+      const supportedLesson = await this.readSupportedLesson(videoId);
+      if (!this.isLoadCurrent(videoId, run)) return;
+      if (supportedLesson) {
+        this.adoptSupportedLesson(supportedLesson);
+        return;
+      }
+      this.supportedLesson = null;
 
       try {
         cues = await this.loadCaptionsFromPlayer(videoId);
@@ -1749,6 +2007,7 @@
       this.activeEnglishIndex = [];
       this.loopIndex = -1;
       this.refs.empty.hidden = this.segments.length > 0;
+      this.lastSessionProgressSignature = '';
       const targetName = languageLabel(this.targetLanguage);
       if (this.refs.translate) {
         this.refs.translate.disabled = this.segments.length === 0;
@@ -1792,7 +2051,49 @@
       });
       this.refs.rows.append(fragment);
       this.segments.forEach((_, index) => this.refreshEnglishRow(index));
+      this.updateSessionProgress();
       this.updatePlayback();
+    }
+
+    updateSessionProgress(time = this.video?.currentTime || 0) {
+      const total = this.segments.length;
+      let title = 'One line at a time';
+      let detail = 'Preparing your transcript…';
+      let percent = 0;
+
+      if (total) {
+        const firstStart = Number(this.segments[0]?.start) || 0;
+        const finalEnd = Number(this.segments[total - 1]?.end) || firstStart;
+        const duration = Math.max(0, finalEnd - firstStart);
+        const normalizedTime = Math.max(firstStart, Math.min(Number(time) || 0, finalEnd));
+        percent = duration > 0
+          ? Math.round(((normalizedTime - firstStart) / duration) * 100)
+          : 0;
+
+        if (normalizedTime >= finalEnd && finalEnd > firstStart) {
+          title = 'Listening complete';
+          detail = 'Nice work — replay a line to lock it in.';
+          percent = 100;
+        } else if (this.activeIndex >= 0) {
+          title = `Passage ${this.activeIndex + 1} of ${total}`;
+          detail = `${percent}% complete · ${this.formatTime(Math.max(0, finalEnd - normalizedTime))} left`;
+        } else {
+          title = 'Ready for a focused listen';
+          detail = `${total} passage${total === 1 ? '' : 's'} · ${this.formatTime(duration)}`;
+        }
+      }
+
+      const signature = `${title}|${detail}|${percent}`;
+      if (signature === this.lastSessionProgressSignature) return;
+      this.lastSessionProgressSignature = signature;
+      if (this.refs.sessionProgressTitle) this.refs.sessionProgressTitle.textContent = title;
+      if (this.refs.sessionProgressDetail) this.refs.sessionProgressDetail.textContent = detail;
+      if (this.refs.sessionProgressCount) this.refs.sessionProgressCount.textContent = `${percent}%`;
+      if (this.refs.sessionProgress) {
+        this.refs.sessionProgress.setAttribute('aria-valuenow', String(percent));
+        this.refs.sessionProgress.setAttribute('aria-valuetext', `${title}, ${percent} percent. ${detail}`);
+      }
+      if (this.refs.sessionProgressBar) this.refs.sessionProgressBar.style.width = `${percent}%`;
     }
 
     createDictationCell(segment, index, row) {
@@ -1910,7 +2211,10 @@
     }
 
     updatePlayback() {
-      if (!this.video || !this.segments.length) return;
+      if (!this.video || !this.segments.length) {
+        this.updateSessionProgress();
+        return;
+      }
       const time = Math.max(0, this.video.currentTime);
       const loopSegment = this.segments[this.loopIndex];
       if (this.settings.loopParagraph && loopSegment && time >= loopSegment.end - 0.03) {
@@ -1921,6 +2225,7 @@
       if (nextIndex !== this.activeIndex) {
         const previous = this.rows[this.activeIndex];
         previous?.row.classList.remove('is-active');
+        previous?.row.removeAttribute('aria-current');
         this.clearActiveWords(previous, 'frenchElements', this.activeFrenchIndex);
         this.clearActiveWords(previous, 'englishElements', this.activeEnglishIndex);
         this.activeIndex = nextIndex;
@@ -1929,6 +2234,7 @@
         if (this.settings.loopParagraph && nextIndex >= 0) this.loopIndex = nextIndex;
         const current = this.rows[nextIndex];
         current?.row.classList.add('is-active');
+        current?.row.setAttribute('aria-current', 'true');
         this.rows.forEach((model, index) => {
           model.row.classList.toggle('is-complete', index < nextIndex || (nextIndex < 0 && model.segment.end <= time));
           model.row.classList.toggle('is-upcoming', index !== nextIndex && model.segment.end > time);
@@ -1942,6 +2248,7 @@
       }
 
       const model = this.rows[this.activeIndex];
+      this.updateSessionProgress(time);
       if (!model) return;
       this.activeFrenchIndex = this.updateActiveWords(model, 'frenchWords', 'frenchElements', this.activeFrenchIndex, time);
       this.activeEnglishIndex = this.updateActiveWords(model, 'englishWords', 'englishElements', this.activeEnglishIndex, time);
@@ -2185,23 +2492,47 @@
 
     observePlayer() {
       this.stopPlayerObserver();
-      const container = document.querySelector('ytd-watch-flexy #player-container-outer')
-        || document.querySelector('ytd-watch-flexy #player');
-      if (!container?.parentElement) return;
-      this.playerContainer = container;
+      const video = this.video?.isConnected
+        ? this.video
+        : document.querySelector('video.html5-main-video') || document.querySelector('video');
+      if (!video) return;
+      const surface = video.closest('#player-container')
+        || video.closest('#movie_player')
+        || video.closest('.html5-video-player')
+        || video.closest('ytd-player');
+      if (!surface?.contains(video)) return;
+      const anchor = surface.closest('#player-container-outer')
+        || surface.closest('#player-full-bleed-container')
+        || surface.closest('#full-bleed-container')
+        || surface.closest('#player')
+        || surface.closest('ytd-player')
+        || surface.parentElement;
+      if (!anchor?.parentElement) return;
+      this.playerContainer = surface;
       this.playerSentinel = document.createElement('span');
       this.playerSentinel.setAttribute('aria-hidden', 'true');
+      this.playerSentinel.dataset.ecouterPlayerBottom = 'true';
       this.playerSentinel.style.cssText = 'display:block;width:1px;height:1px;pointer-events:none;';
-      container.parentElement.insertBefore(this.playerSentinel, container);
+      // Observe the natural player's bottom edge. A marker before the player
+      // disappears as soon as its top scrolls away and activates mini mode
+      // while most of the video is still visible.
+      anchor.parentElement.insertBefore(this.playerSentinel, anchor.nextSibling);
       this.playerObserver = new IntersectionObserver(([entry]) => {
-        this.playerPastViewport = !entry.isIntersecting && entry.boundingClientRect.bottom < 0;
-        const shouldMinimize = this.playerPastViewport
-          && this.settings.miniPlayer
-          && !document.fullscreenElement
-          && this.active;
-        this.setMiniPlayer(shouldMinimize);
+        this.playerPastViewport = !entry.isIntersecting && entry.boundingClientRect.bottom <= 0;
+        this.setMiniPlayer(this.shouldShowMiniPlayer());
       }, { threshold: 0 });
       this.playerObserver.observe(this.playerSentinel);
+    }
+
+    shouldShowMiniPlayer() {
+      const youtubeMiniPlayerActive = this.video
+        ?.closest('#movie_player')
+        ?.classList.contains('ytp-player-minimized');
+      return this.playerPastViewport
+        && this.settings.miniPlayer
+        && !document.fullscreenElement
+        && !youtubeMiniPlayerActive
+        && this.active;
     }
 
     stopPlayerObserver() {
@@ -2213,26 +2544,42 @@
     }
 
     setMiniPlayer(enabled) {
-      if (!this.playerContainer) return;
-      if (enabled) {
+      const shouldEnable = Boolean(enabled && this.playerContainer);
+      const wasEnabled = this.playerContainer?.dataset.ecouterMiniPlayer === 'true';
+      this.refs.app?.classList.toggle('mini-player-active', shouldEnable);
+      if (!this.playerContainer) {
+        if (!shouldEnable) {
+          this.miniClose?.remove();
+          this.miniClose = null;
+        }
+        return;
+      }
+      if (shouldEnable) {
         this.playerContainer.dataset.ecouterMiniPlayer = 'true';
         if (!this.miniClose) {
           this.miniClose = document.createElement('button');
           this.miniClose.id = 'ecouter-mini-close';
           this.miniClose.type = 'button';
           this.miniClose.textContent = '×';
-          this.miniClose.setAttribute('aria-label', 'Close mini player');
-          this.miniClose.addEventListener('click', () => {
+          this.miniClose.setAttribute('aria-label', 'Turn off mini player');
+          this.miniClose.title = 'Turn off mini player';
+          this.miniClose.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const focusTarget = this.refs.miniPlayerToggle;
             this.settings.miniPlayer = false;
             this.saveSettings();
             this.applySettings();
+            queueMicrotask(() => focusTarget?.focus({ preventScroll: true }));
           }, { signal: this.abort?.signal });
-          document.body.append(this.miniClose);
+          this.playerContainer.append(this.miniClose);
         }
       } else {
         delete this.playerContainer.dataset.ecouterMiniPlayer;
         this.miniClose?.remove();
         this.miniClose = null;
+      }
+      if (wasEnabled !== shouldEnable) {
+        window.requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
       }
     }
 
@@ -2257,6 +2604,7 @@
       this.captionMetadata = null;
       this.paragraphSource = '';
       this.currentStudy = null;
+      this.supportedLesson = null;
       this.sourceTrack = null;
       this.audioSession = null;
       this.lastAcousticSignature = '';
@@ -2321,9 +2669,15 @@
       }
       const pageVideo = document.querySelector('video.html5-main-video') || document.querySelector('video');
       if (pageVideo && pageVideo !== this.video) this.connectVideo();
-      if (!this.playerContainer?.isConnected) {
+      if (
+        !this.playerContainer?.isConnected
+        || !this.playerContainer.contains(this.video)
+        || !this.playerSentinel?.isConnected
+      ) {
         this.setMiniPlayer(false);
         this.observePlayer();
+      } else {
+        this.setMiniPlayer(this.shouldShowMiniPlayer());
       }
     }
 

@@ -35,6 +35,16 @@ test('transcript preparation binds results to the initiating video ID', () => {
   assert.match(body, /study\.request\.mediaId !== videoId/);
 });
 
+test('an exact supported lesson is validated and adopted before any YouTube transcript request', () => {
+  const body = methodBody('loadTranscriptFromPage', 'captureEnglishFromPage');
+  const supportedRead = body.indexOf('await this.readSupportedLesson(videoId)');
+  const captionRead = body.indexOf('await this.loadCaptionsFromPlayer(videoId)');
+
+  assert.ok(supportedRead >= 0 && supportedRead < captionRead);
+  assert.match(body, /this\.isLoadCurrent\(videoId, run\)/);
+  assert.match(body, /this\.adoptSupportedLesson\(supportedLesson\)/);
+});
+
 test('audio results are bound to the active capture session, video, and selected track', () => {
   const start = content.indexOf('    handleAudioMessage(');
   const end = content.indexOf('    handleAudioCaptureState(', start + 1);
@@ -55,6 +65,16 @@ test('navigation clears the acoustic session before waiting on the next video', 
 
   assert.ok(clearSession >= 0 && clearSession < firstAwait);
   assert.ok(resetReducer >= 0 && resetReducer < firstAwait);
+  assert.ok(body.indexOf('this.supportedLesson = null') < firstAwait);
+});
+
+test('reviewed supported lessons cannot be rewritten by asynchronous acoustic evidence', () => {
+  const start = content.indexOf('    async applyAcousticEvidence(');
+  const end = content.indexOf('    transcriptSignature(', start + 1);
+  const body = content.slice(start, end);
+
+  assert.match(body, /if \(this\.supportedLesson \|\|/);
+  assert.match(content, /reason: 'supported-offline-lesson'/);
 });
 
 test('an inactive SPA navigation cannot reuse the previous video transcript', () => {

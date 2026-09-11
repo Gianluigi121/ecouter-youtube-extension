@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Écouter — YouTube Study Mode",
-  "version": "0.7.0",
+  "version": "0.7.3",
   "description": "Turn spoken YouTube videos into audio-verified multilingual reading workspaces.",
   "minimum_chrome_version": "138",
   "permissions": ["activeTab", "offscreen", "scripting", "storage", "tabCapture"],
@@ -34,7 +34,12 @@
   },
   "web_accessible_resources": [
     {
-      "resources": ["content.css", "channel-maps/leo.json"],
+      "resources": [
+        "content.css",
+        "channel-maps/leo.json",
+        "supported-lessons/index.json",
+        "supported-lessons/*/*.json"
+      ],
       "matches": ["https://www.youtube.com/*", "https://youtube.com/*"]
     }
   ]

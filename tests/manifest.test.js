@@ -28,6 +28,24 @@ test('publishes a timing-only Leo channel map without transcript text', () => {
   assert.ok(Object.values(map.videos).every((video) => video.paragraphCount === video.paragraphs.length));
 });
 
+test('publishes checksum-indexed full supported lessons separately from the timing-only fallback', () => {
+  const resources = manifest.web_accessible_resources || [];
+  const lessonRule = resources.find((rule) => (
+    rule.resources?.includes('supported-lessons/index.json')
+    && rule.resources?.includes('supported-lessons/*/*.json')
+  ));
+  const index = JSON.parse(fs.readFileSync(
+    path.join(extensionRoot, 'supported-lessons', 'index.json'),
+    'utf8',
+  ));
+
+  assert.ok(lessonRule, 'supported lesson assets must be readable by the injected interface');
+  assert.ok(index.lessons.QwWgrYHv53A);
+  assert.equal(index.lessons.QwWgrYHv53A.counts.paragraphs, 26);
+  assert.equal(Object.keys(index.lessons).length, 189);
+  assert.deepEqual(Object.keys(index.channels).sort(), ['adeline', 'gaspard', 'leo', 'yourbestfrench']);
+});
+
 test('keeps package and extension versions synchronized', () => {
   const packageJson = JSON.parse(fs.readFileSync(path.join(extensionRoot, 'package.json'), 'utf8'));
   assert.equal(packageJson.version, manifest.version);
